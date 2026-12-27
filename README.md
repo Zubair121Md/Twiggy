@@ -7,7 +7,7 @@ Say "order something spicy under ₹300 that arrives in 30 minutes, no peanuts, 
 ## What it does
 
 - **Commerce API:** accounts, profiles, restaurant and dish search, carts, orders, and an order simulator.
-- **MCP server:** eight typed tools at `/mcp` over Streamable HTTP. Each bearer token belongs to one user.
+- **MCP server:** eight typed tools at `/mcp` over Streamable HTTP. Each bearer token belongs to one user. Genie uses the same tools from inside the app.
 - **Genie:** a web chat with streamed replies, a readable list of the steps it took, order cards that update live, and voice input.
 - **Guardrails in code:** diet, allergens, closed restaurants, a second yes above ₹2,000 or above your budget, and one order per confirmation id.
 
@@ -143,6 +143,7 @@ How to read these numbers:
 1. Create a Postgres database, for example on Supabase, and copy the pooled connection string.
 2. Import the repository into Vercel and set `DATABASE_URL`.
 3. Deploy, then open `/api/health`. It should report 120 restaurants.
+4. Share the production address that Vercel shows on the project page. Links that Vercel makes for a single deployment can be locked behind a Vercel login unless you turn off **Deployment Protection** in the project settings.
 
 The first request creates the tables and loads the catalogue. Leave `TWIGGY_NOW` unset on a public site.
 

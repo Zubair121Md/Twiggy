@@ -14,7 +14,7 @@ flowchart LR
   Rules --> DB[(Postgres or PGlite)]
 ```
 
-Genie calls its own MCP server over HTTP instead of importing the functions. That adds a few milliseconds per call. In return, Genie cannot do anything that an outside client can't, and every conversation tests the public tools.
+Genie uses the same MCP server that outside clients reach at `/mcp`, but connects to it inside the process instead of through the public URL. It still uses the official MCP client and the same tool schemas. A request from the server to its own public URL fails when a host puts a login wall in front of the site. Vercel Deployment Protection does exactly that on preview links.
 
 ## One order, step by step
 

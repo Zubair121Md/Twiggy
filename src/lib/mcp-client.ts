@@ -1,3 +1,7 @@
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { userFromToken } from "./auth";
+import { createTwiggyMcpServer } from "./mcp-server";
 import { describeStep } from "./agent/describe";
 
 export type ToolTrace = {
@@ -12,63 +16,65 @@ export type ToolTrace = {
 
 export type ToolCall = (name: string, args?: Record<string, unknown>) => Promise<{ result: unknown; isError: boolean }>;
 
-let rpc = 1;
+
+/**
+ * Genie uses the same MCP server that outside clients reach at /mcp, connected inside the
+ * process. Calling the public URL from the server itself breaks on hosts that put a login
+ * wall in front of the site, such as Vercel Deployment Protection.
+ */
+async function connect(token: string) {
+  const user = await userFromToken(token);
+  if (!user) return null;
+  const server = createTwiggyMcpServer(user.id);
+  const client = new Client({ name: "twiggy-genie", version: "1.0.0" });
+  const [clientEnd, serverEnd] = InMemoryTransport.createLinkedPair();
+  await Promise.all([server.connect(serverEnd), client.connect(clientEnd)]);
+  const close = async () => {
+    await client.close().catch(() => undefined);
+    await server.close().catch(() => undefined);
+  };
+  return { client, close };
+}
 
 export async function callMcpTool(
-  origin: string,
+  _origin: string,
   token: string,
   name: string,
   args: Record<string, unknown> = {},
 ): Promise<{ result: unknown; isError: boolean }> {
-  const response = await fetch(`${origin}/mcp`, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${token}`,
-      "Content-Type": "application/json",
-      Accept: "application/json, text/event-stream",
-    },
-    body: JSON.stringify({
-      jsonrpc: "2.0",
-      id: rpc++,
-      method: "tools/call",
-      params: { name, arguments: args },
-    }),
-  });
-  const raw = await response.text();
-  if (!response.ok) {
-    return { result: { error: raw || response.statusText }, isError: true };
-  }
-  const payload = parseRpc(raw);
-  if (payload.error) return { result: payload.error, isError: true };
-  const toolResult = payload.result as {
-    isError?: boolean;
-    structuredContent?: unknown;
-    content?: { text?: string }[];
-  };
-  const structured = toolResult?.structuredContent;
-  if (structured) return { result: structured, isError: Boolean(toolResult.isError) };
-  const text = toolResult?.content?.[0]?.text;
-  if (text) {
+  const link = await connect(token);
+  if (!link) return { result: { error: "Sign in required" }, isError: true };
+  try {
+    const outcome = (await link.client.callTool({ name, arguments: args })) as {
+      isError?: boolean;
+      structuredContent?: unknown;
+      content?: { text?: string }[];
+    };
+    const isError = Boolean(outcome.isError);
+    if (!isError && outcome.structuredContent) return { result: outcome.structuredContent, isError };
+    const text = outcome.content?.[0]?.text;
+    if (!text) return { result: outcome, isError };
     try {
-      return { result: JSON.parse(text), isError: Boolean(toolResult.isError) };
+      return { result: JSON.parse(text), isError };
     } catch {
-      return { result: text, isError: Boolean(toolResult.isError) };
+      return { result: text, isError };
     }
+  } catch (error) {
+    return { result: { error: error instanceof Error ? error.message : "Tool call failed" }, isError: true };
+  } finally {
+    await link.close();
   }
-  return { result: toolResult ?? payload, isError: Boolean(toolResult?.isError) };
 }
 
-function parseRpc(raw: string): { result?: unknown; error?: unknown } {
-  const trimmed = raw.trim();
-  if (trimmed.startsWith("{")) return JSON.parse(trimmed) as { result?: unknown; error?: unknown };
-  const dataLines = trimmed
-    .split("\n")
-    .filter((line) => line.startsWith("data:"))
-    .map((line) => line.slice(5).trim())
-    .filter(Boolean);
-  const last = dataLines.at(-1);
-  if (!last) return { error: { message: "Empty MCP response" } };
-  return JSON.parse(last) as { result?: unknown; error?: unknown };
+/** The server's own tool definitions, so the model gets the real schemas. */
+export async function listMcpTools(_origin: string, token: string) {
+  const link = await connect(token);
+  if (!link) throw new Error("MCP tools/list failed");
+  try {
+    return (await link.client.listTools()).tools;
+  } finally {
+    await link.close();
+  }
 }
 
 /** Runs tools over MCP, records each one, and reports it as soon as it finishes. */
@@ -83,21 +89,4 @@ export function mcpCaller(origin: string, token: string, onStep?: (step: ToolTra
     return { result, isError };
   };
   return { trace, call };
-}
-
-/** The server's own tool definitions, so the model gets the real schemas. */
-export async function listMcpTools(origin: string, token: string) {
-  const response = await fetch(`${origin}/mcp`, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${token}`,
-      "Content-Type": "application/json",
-      Accept: "application/json, text/event-stream",
-    },
-    body: JSON.stringify({ jsonrpc: "2.0", id: rpc++, method: "tools/list", params: {} }),
-  });
-  const payload = parseRpc(await response.text());
-  const tools = (payload.result as { tools?: { name: string; description?: string; inputSchema: unknown }[] } | undefined)?.tools;
-  if (!tools) throw new Error("MCP tools/list failed");
-  return tools;
 }

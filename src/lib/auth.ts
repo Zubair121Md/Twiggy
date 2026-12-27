@@ -99,6 +99,8 @@ export async function createUser(input: {
   const center = CITY_CENTERS[input.city];
   const id = newId("usr");
   const allergens = normalizeAllergens(input.allergens);
+  const taken = await sql("select 1 from users where email = $1", [email]);
+  if (taken.length) throw new Error("An account with this email already exists. Log in instead.");
   await sql(
     `insert into users
       (id, email, password_hash, name, diet, allergens, city, budget, address_line, lat, lng)
