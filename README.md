@@ -87,7 +87,7 @@ Claude Desktop, in `claude_desktop_config.json`:
 
 Without a model key, Genie runs on a **rule-based planner**. It costs nothing and gives the same answer every time, but it understands only the phrasing it was written for.
 
-With a key, the model searches and edits the cart. It has no tool for pricing or placing an order. Code shows the preview, reads the yes, and places the order in both modes. If the model fails or takes longer than 20 seconds, the planner answers instead, and the reply says that the rules answered. The chat shows whether the last reply used the model or the rules. `/api/health` reports `genie: "model"` only when a key is configured. That does not by itself prove a model call succeeded.
+With a key, the model searches and edits the cart. It has no tool for pricing or placing an order. Code shows the preview, reads the yes, and places the order in both modes. Tool schemas sent to Groq drop JSON Schema metadata, and parallel tool calls are turned off because `openai/gpt-oss-120b` does not support them. If the model fails or takes longer than 20 seconds, the planner answers instead, and the reply says that the rules answered. The chat shows whether the last reply used the model or the rules. `/api/health` reports `genie: "model"` only when a key is configured. That does not by itself prove a model call succeeded. The server log records provider, model, latency, and status. A rejected request also records a short provider message, with the key removed.
 
 Vegan means a vegetarian dish with no dairy and no egg on the catalogue allergen list. The catalogue does not list every ingredient, and it does not record shared-kitchen contact.
 

@@ -41,7 +41,12 @@ export async function runLlmAgent(input: AgentInput, config: LlmConfig): Promise
       answer = reply.content;
       break;
     }
-    messages.push({ role: "assistant", content: reply.content, tool_calls: reply.toolCalls });
+    messages.push({
+      role: "assistant",
+      content: reply.content || null,
+      tool_calls: reply.toolCalls,
+      ...(reply.reasoning ? { reasoning: reply.reasoning } : {}),
+    });
     for (const toolCall of reply.toolCalls) {
       const { name } = toolCall.function;
       let result: unknown;
@@ -53,7 +58,7 @@ export async function runLlmAgent(input: AgentInput, config: LlmConfig): Promise
         if (!outcome.isError && (name === "add_to_cart" || name === "view_cart")) ctx.cart = result as Cart;
         if (!outcome.isError && (name === "track_order" || name === "cancel_order")) orderId = (result as { order_id: string }).order_id;
       }
-      messages.push({ role: "tool", tool_call_id: toolCall.id, content: JSON.stringify(result) });
+      messages.push({ role: "tool", tool_call_id: toolCall.id, name, content: JSON.stringify(result) });
     }
   }
 

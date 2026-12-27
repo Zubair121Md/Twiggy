@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { test } from "node:test";
-import { completeChat, llmConfig, ModelError, type LlmConfig } from "../src/lib/llm";
+import { completeChat, llmConfig, ModelError, safeTool, type LlmConfig } from "../src/lib/llm";
 
 const config: LlmConfig = {
   provider: "groq",
@@ -98,6 +98,44 @@ test("a malformed model response is rejected", async () => {
       await assert.rejects(() => completeChat({ ...config, baseUrl: base }, { messages: [] }), (error: unknown) => error instanceof ModelError && error.kind === "malformed");
     },
   );
+});
+
+test("a Groq tool request drops schema metadata and turns parallel calls off", async () => {
+  let posted = "";
+  const server = createServer((request, response) => {
+    const chunks: Buffer[] = [];
+    request.on("data", (chunk) => chunks.push(chunk as Buffer));
+    request.on("end", () => {
+      posted = Buffer.concat(chunks).toString("utf8");
+      response.writeHead(200, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ choices: [{ message: { content: null, reasoning: "look up idli", tool_calls: [{ id: "call_1", function: { name: "search_restaurants", arguments: { query: "idli" } } }] } }] }));
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  const port = typeof address === "object" && address ? address.port : 0;
+  try {
+    const reply = await completeChat(
+      { ...config, baseUrl: `http://127.0.0.1:${port}` },
+      {
+        messages: [{ role: "user", content: "idli" }],
+        tools: [{ type: "function", function: { name: "view_cart", description: "Cart", parameters: { $schema: "http://json-schema.org/draft-07/schema#", type: "object", properties: {} } } }],
+      },
+    );
+    const body = JSON.parse(posted) as { parallel_tool_calls?: boolean; tools?: { function: { parameters: Record<string, unknown> } }[] };
+    assert.equal(body.parallel_tool_calls, false);
+    assert.equal(body.tools?.[0]?.function.parameters.$schema, undefined);
+    assert.equal(reply.toolCalls[0]?.function.arguments, JSON.stringify({ query: "idli" }));
+    assert.equal(reply.reasoning, "look up idli");
+    assert.equal(JSON.stringify(body).includes("test-key"), false);
+  } finally {
+    await new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())));
+  }
+});
+
+test("schema cleanup keeps the parameter names", () => {
+  const cleaned = safeTool({ function: { name: "search_restaurants", parameters: { $schema: "draft", type: "object", properties: { query: { type: "string" } } } } });
+  assert.deepEqual(cleaned.function.parameters, { type: "object", properties: { query: { type: "string" } } });
 });
 
 test("a timeout is retried once and then reported", async () => {

@@ -1,4 +1,4 @@
-import { chat, mcpClient, newDiner, orders } from "./client";
+import { chat, editProfile, mcpClient, newDiner, orders } from "./client";
 
 let failures = 0;
 function check(value: unknown, message: string) {
@@ -98,6 +98,40 @@ async function main() {
   const profile = await fetch(`${(await import("./client")).base}/api/me`, { headers: { Authorization: `Bearer ${talk}` } });
   const saved = (await profile.json()) as { user: { allergens: string[] } };
   check(saved.user.allergens.includes("peanut"), "the peanut allergy is still on the profile");
+
+  const both = await newDiner({ diet: "veg", allergens: ["peanut", "dairy"], city: "Bengaluru", budget: 800 });
+  const bothCart = await mcpClient(both);
+  const peanutDairy = await bothCart.call("search_restaurants", { query: "dabeli" });
+  check(peanutDairy.data.count === 0, "two allergies still hide Dabeli");
+  const paneer = await bothCart.call("search_restaurants", { query: "paneer", limit: 5 });
+  const paneerDishes = (paneer.data.restaurants ?? []).flatMap((place: { matching_dishes: { allergens: string[] }[] }) => place.matching_dishes);
+  check(paneerDishes.every((dish: { allergens: string[] }) => !dish.allergens.includes("dairy") && !dish.allergens.includes("peanut")), "two allergies hide every matching dish that lists either one");
+  await bothCart.client.close();
+
+  const empty = await chat(await newDiner({ diet: "veg", allergens: ["peanut"], city: "Bengaluru", budget: 800 }), "order idli sambar");
+  check(/does not record other ingredients|cross-contact/i.test(empty.reply), "an empty allergen list is not treated as proof the dish is safe");
+  check(empty.cart.items.every((item) => !item.allergens.includes("peanut")), "an empty-list dish in the cart still has no listed peanut");
+
+  const changed = await newDiner({ diet: "veg", allergens: ["peanut"], city: "Bengaluru", budget: 3000 });
+  const south = await chat(changed, "South Indian food under 400");
+  const cuisine = await chat(changed, "Change cuisine to Chinese");
+  check(cuisine.cart.items[0]?.name !== south.cart.items[0]?.name && /swapped|chinese|chilli/i.test(cuisine.reply), "a cuisine change is acknowledged and the cart follows it");
+  const mild = await chat(changed, "I want something mild");
+  const mildSpice = (mild.cart.items[0] as { spice_level?: number } | undefined)?.spice_level ?? 9;
+  check(/mild|spice/i.test(mild.reply) && mildSpice <= 2, "a spice change is acknowledged and the cart follows it");
+  const cartView = await chat(changed, "show my cart");
+  check((await orders(changed)).length === 0, "viewing the cart does not place an order");
+  check(Boolean(south.cart.items.length || cuisine.cart.items.length || cartView.cart.items.length), "the conversation still has a cart or an honest empty result");
+
+  const profileChange = await newDiner({ diet: "veg", allergens: [], city: "Bengaluru", budget: 800 });
+  await chat(profileChange, "order dabeli");
+  await editProfile(profileChange, { allergens: ["peanut", "gluten"] });
+  const afterProfile = await mcpClient(profileChange);
+  const left = await afterProfile.call("view_cart");
+  check(!left.data.items.some((item: { name: string }) => /dabeli/i.test(item.name)), "a profile change removes a dish that is no longer safe");
+  const blockedCheckout = await afterProfile.call("preview_order");
+  check(blockedCheckout.isError || !left.data.items.length, "an unsafe dish cannot be previewed for checkout");
+  await afterProfile.client.close();
 
   if (failures) {
     console.error(`${failures} guardrail checks failed`);

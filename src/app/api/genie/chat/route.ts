@@ -95,7 +95,8 @@ async function run(input: AgentInput): Promise<{ mode: "llm" | "planner"; turn: 
       return { mode: "llm", turn, cost: turn.cost };
     } catch (error) {
       const kind = error instanceof Error ? error.message : "The model request failed";
-      console.error("Model turn failed, using the planner", kind);
+      const status = error && typeof error === "object" && "status" in error ? error.status : 0;
+      console.error("Model turn failed, using the planner", kind, status);
       const turn = await runPlanner(input);
       turn.lead = `The model was unavailable, so this reply used the built-in rules. ${turn.lead}`;
       turn.reply = `The model was unavailable, so this reply used the built-in rules. ${turn.reply}`;
