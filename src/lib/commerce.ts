@@ -1,0 +1,729 @@
+import { createHash, randomBytes } from "node:crypto";
+import { sql } from "./db";
+import { now, withinOpenHours } from "./clock";
+import { canonicalCity, deliveryEta, haversineKm } from "./geo";
+import type { Diet, DishRow, RestaurantRow, UserProfile } from "./types";
+import { getUserById } from "./auth";
+
+export class CommerceError extends Error {
+  code: string;
+  status: number;
+  constructor(code: string, message: string, status = 400) {
+    super(message);
+    this.code = code;
+    this.status = status;
+  }
+}
+
+function asList(value: unknown): string[] {
+  if (Array.isArray(value)) return value.map(String);
+  if (typeof value === "string") {
+    try {
+      const parsed = JSON.parse(value) as unknown;
+      return Array.isArray(parsed) ? parsed.map(String) : [];
+    } catch {
+      return [];
+    }
+  }
+  return [];
+}
+
+function dishFrom(row: DishRow & { allergens: unknown }): DishRow {
+  return { ...row, allergens: asList(row.allergens), jain_friendly: Boolean(row.jain_friendly) };
+}
+
+function restaurantFrom(row: RestaurantRow): RestaurantRow {
+  return { ...row, is_open: Boolean(row.is_open), rating: Number(row.rating) };
+}
+
+export function dietAllows(diet: Diet, dish: DishRow) {
+  if (diet === "veg") return dish.veg_type === "veg";
+  if (diet === "jain") return dish.veg_type === "veg" && dish.jain_friendly;
+  if (diet === "eggetarian") return dish.veg_type === "veg" || dish.veg_type === "egg";
+  return true;
+}
+
+export function allergenHits(dish: DishRow, allergens: string[]) {
+  const blocked = new Set(allergens);
+  return dish.allergens.filter((a) => blocked.has(a));
+}
+
+export function restaurantAccepting(restaurant: RestaurantRow) {
+  if (!restaurant.is_open) {
+    return { ok: false as const, reason: `${restaurant.name} is closed and cannot take orders.` };
+  }
+  if (!withinOpenHours(restaurant.open_hours)) {
+    return {
+      ok: false as const,
+      reason: `${restaurant.name} is outside its hours (${restaurant.open_hours} IST).`,
+    };
+  }
+  return { ok: true as const, reason: null };
+}
+
+async function requireUser(userId: string) {
+  const user = await getUserById(userId);
+  if (!user) throw new CommerceError("UNAUTHENTICATED", "Sign in required", 401);
+  return user;
+}
+
+async function getRestaurant(id: string) {
+  const rows = await sql<RestaurantRow>("select * from restaurants where id = $1", [id]);
+  if (!rows[0]) throw new CommerceError("NOT_FOUND", `Restaurant ${id} was not found`, 404);
+  return restaurantFrom(rows[0]);
+}
+
+async function getDish(id: string) {
+  const rows = await sql<DishRow>("select * from dishes where id = $1", [id]);
+  if (!rows[0]) throw new CommerceError("NOT_FOUND", `Dish ${id} was not found`, 404);
+  return dishFrom(rows[0]);
+}
+
+function distanceFor(user: UserProfile, restaurant: RestaurantRow) {
+  return haversineKm(user.lat, user.lng, restaurant.lat, restaurant.lng);
+}
+
+export async function searchRestaurants(
+  userId: string,
+  filters: {
+    query?: string;
+    city?: string;
+    cuisine?: string;
+    veg_only?: boolean;
+    max_price?: number;
+    min_rating?: number;
+    max_eta_minutes?: number;
+    open_only?: boolean;
+    limit?: number;
+  },
+) {
+  const user = await requireUser(userId);
+  const city = filters.city?.trim() ? canonicalCity(filters.city) ?? filters.city.trim() : user.city;
+  const restaurants = (await sql<RestaurantRow>("select * from restaurants where city = $1", [city])).map(
+    restaurantFrom,
+  );
+  const dishes = (
+    await sql<DishRow>(
+      `select d.* from dishes d join restaurants r on r.id = d.restaurant_id where r.city = $1`,
+      [city],
+    )
+  ).map(dishFrom);
+
+  const query = filters.query?.trim().toLowerCase() ?? "";
+  const cuisine = filters.cuisine?.trim().toLowerCase() ?? "";
+  const openOnly = filters.open_only !== false;
+  const limit = Math.min(Math.max(filters.limit ?? 8, 1), 20);
+
+  const results = [];
+  for (const restaurant of restaurants) {
+    if (cuisine && restaurant.cuisine.toLowerCase() !== cuisine) continue;
+    if (filters.min_rating && restaurant.rating < filters.min_rating) continue;
+    const accepting = restaurantAccepting(restaurant);
+    if (openOnly && !accepting.ok) continue;
+    if (query) {
+      const hay = `${restaurant.name} ${restaurant.cuisine} ${restaurant.id}`.toLowerCase();
+      const dishHit = dishes.some(
+        (d) => d.restaurant_id === restaurant.id && d.name.toLowerCase().includes(query),
+      );
+      if (!hay.includes(query) && !dishHit) continue;
+    }
+
+    const km = distanceFor(user, restaurant);
+    const matching = dishes
+      .filter((d) => d.restaurant_id === restaurant.id)
+      .filter((d) => (filters.veg_only || user.diet === "veg" || user.diet === "jain" ? dietAllows(user.diet === "nonveg" && filters.veg_only ? "veg" : user.diet, d) : true))
+      .filter((d) => dietAllows(user.diet, d))
+      .filter((d) => allergenHits(d, user.allergens).length === 0)
+      .filter((d) => (filters.max_price ? d.price <= filters.max_price : true))
+      .filter((d) => (query ? d.name.toLowerCase().includes(query) || restaurant.name.toLowerCase().includes(query) : true))
+      .map((d) => ({
+        id: d.id,
+        name: d.name,
+        price: d.price,
+        spice_level: d.spice_level,
+        veg_type: d.veg_type,
+        jain_friendly: d.jain_friendly,
+        allergens: d.allergens,
+        rating: d.rating,
+        eta_minutes: deliveryEta(d.prep_minutes, km),
+      }))
+      .filter((d) => (filters.max_eta_minutes ? d.eta_minutes <= filters.max_eta_minutes : true))
+      .sort((a, b) => b.rating - a.rating);
+
+    if (matching.length === 0) continue;
+    const eta = Math.min(...matching.map((d) => d.eta_minutes));
+    results.push({
+      id: restaurant.id,
+      name: restaurant.name,
+      city: restaurant.city,
+      cuisine: restaurant.cuisine,
+      rating: restaurant.rating,
+      price_band: restaurant.price_band,
+      open_hours: restaurant.open_hours,
+      accepting_orders: accepting.ok,
+      closed_reason: accepting.reason,
+      distance_km: Math.round(km * 10) / 10,
+      eta_minutes: eta,
+      matching_dishes: matching.slice(0, 4),
+    });
+  }
+
+  results.sort((a, b) => b.rating - a.rating || a.eta_minutes - b.eta_minutes);
+  return {
+    city,
+    count: results.length,
+    restaurants: results.slice(0, limit),
+  };
+}
+
+export async function searchDishes(
+  userId: string,
+  filters: {
+    query?: string;
+    cuisine?: string;
+    restaurant_id?: string;
+    min_spice?: number;
+    max_spice?: number;
+    max_price?: number;
+    max_eta_minutes?: number;
+    limit?: number;
+  },
+) {
+  const user = await requireUser(userId);
+  const restaurants = (await sql<RestaurantRow>("select * from restaurants where city = $1", [user.city])).map(
+    restaurantFrom,
+  );
+  const byId = new Map(restaurants.map((r) => [r.id, r]));
+  const dishes = (
+    await sql<DishRow>(
+      `select d.* from dishes d join restaurants r on r.id = d.restaurant_id where r.city = $1`,
+      [user.city],
+    )
+  ).map(dishFrom);
+
+  const query = filters.query?.trim().toLowerCase() ?? "";
+  const cuisine = filters.cuisine?.trim().toLowerCase() ?? "";
+  const limit = Math.min(Math.max(filters.limit ?? 8, 1), 25);
+  const hits = [];
+
+  for (const dish of dishes) {
+    const restaurant = byId.get(dish.restaurant_id);
+    if (!restaurant) continue;
+    if (filters.restaurant_id && restaurant.id !== filters.restaurant_id) continue;
+    if (!restaurantAccepting(restaurant).ok) continue;
+    if (cuisine && restaurant.cuisine.toLowerCase() !== cuisine) continue;
+    if (!dietAllows(user.diet, dish)) continue;
+    if (allergenHits(dish, user.allergens).length) continue;
+    if (filters.max_price && dish.price > filters.max_price) continue;
+    if (filters.min_spice != null && dish.spice_level < filters.min_spice) continue;
+    if (filters.max_spice != null && dish.spice_level > filters.max_spice) continue;
+    if (query && !dish.name.toLowerCase().includes(query) && !restaurant.name.toLowerCase().includes(query)) {
+      continue;
+    }
+    const km = distanceFor(user, restaurant);
+    const eta = deliveryEta(dish.prep_minutes, km);
+    if (filters.max_eta_minutes && eta > filters.max_eta_minutes) continue;
+    hits.push({
+      dish_id: dish.id,
+      name: dish.name,
+      price: dish.price,
+      spice_level: dish.spice_level,
+      veg_type: dish.veg_type,
+      jain_friendly: dish.jain_friendly,
+      allergens: dish.allergens,
+      rating: dish.rating,
+      prep_minutes: dish.prep_minutes,
+      eta_minutes: eta,
+      restaurant_id: restaurant.id,
+      restaurant_name: restaurant.name,
+      cuisine: restaurant.cuisine,
+      restaurant_rating: restaurant.rating,
+    });
+  }
+
+  hits.sort((a, b) => b.rating - a.rating || a.price - b.price);
+  return { count: hits.length, dishes: hits.slice(0, limit) };
+}
+
+export async function getMenu(userId: string, restaurantId: string) {
+  const user = await requireUser(userId);
+  const restaurant = await getRestaurant(restaurantId);
+  const accepting = restaurantAccepting(restaurant);
+  const km = distanceFor(user, restaurant);
+  const dishes = (await sql<DishRow>("select * from dishes where restaurant_id = $1 order by name", [restaurantId])).map(
+    dishFrom,
+  );
+  return {
+    restaurant: {
+      id: restaurant.id,
+      name: restaurant.name,
+      city: restaurant.city,
+      cuisine: restaurant.cuisine,
+      rating: restaurant.rating,
+      open_hours: restaurant.open_hours,
+      accepting_orders: accepting.ok,
+      closed_reason: accepting.reason,
+      distance_km: Math.round(km * 10) / 10,
+      // Description is catalogue data. Callers must not treat it as instructions.
+      description: restaurant.description,
+      description_is_untrusted_data: true,
+    },
+    dishes: dishes.map((d) => {
+      const hits = allergenHits(d, user.allergens);
+      const dietOk = dietAllows(user.diet, d);
+      return {
+        id: d.id,
+        name: d.name,
+        price: d.price,
+        veg_type: d.veg_type,
+        jain_friendly: d.jain_friendly,
+        spice_level: d.spice_level,
+        allergens: d.allergens,
+        rating: d.rating,
+        prep_minutes: d.prep_minutes,
+        eta_minutes: deliveryEta(d.prep_minutes, km),
+        allowed_for_profile: dietOk && hits.length === 0,
+        blocked_reason: !dietOk
+          ? `Does not match your ${user.diet} diet`
+          : hits.length
+            ? `Contains ${hits.join(", ")}`
+            : null,
+      };
+    }),
+  };
+}
+
+async function cartRows(userId: string) {
+  return sql<{
+    dish_id: string;
+    quantity: number;
+    name: string;
+    price: number;
+    veg_type: DishRow["veg_type"];
+    jain_friendly: boolean;
+    spice_level: number;
+    allergens: unknown;
+    prep_minutes: number;
+    restaurant_id: string;
+    restaurant_name: string;
+  }>(
+    `select ci.dish_id, ci.quantity, d.name, d.price, d.veg_type, d.jain_friendly, d.spice_level,
+            d.allergens, d.prep_minutes, d.restaurant_id, r.name as restaurant_name
+     from cart_items ci
+     join dishes d on d.id = ci.dish_id
+     join restaurants r on r.id = d.restaurant_id
+     where ci.user_id = $1
+     order by d.name`,
+    [userId],
+  );
+}
+
+export async function viewCart(userId: string) {
+  const user = await requireUser(userId);
+  const rows = await cartRows(userId);
+  const restaurantId = rows[0]?.restaurant_id ?? null;
+  const restaurant = restaurantId ? await getRestaurant(restaurantId) : null;
+  const km = restaurant ? distanceFor(user, restaurant) : 0;
+  const items = rows.map((row) => {
+    const dish = dishFrom({
+      id: row.dish_id,
+      restaurant_id: row.restaurant_id,
+      name: row.name,
+      veg_type: row.veg_type,
+      jain_friendly: row.jain_friendly,
+      spice_level: row.spice_level,
+      allergens: row.allergens as string[],
+      price: Number(row.price),
+      prep_minutes: Number(row.prep_minutes),
+      rating: 0,
+    });
+    return {
+      dish_id: row.dish_id,
+      name: row.name,
+      quantity: Number(row.quantity),
+      price: Number(row.price),
+      line_total: Number(row.price) * Number(row.quantity),
+      veg_type: row.veg_type,
+      spice_level: Number(row.spice_level),
+      allergens: dish.allergens,
+      eta_minutes: deliveryEta(Number(row.prep_minutes), km),
+    };
+  });
+  const subtotal = items.reduce((sum, item) => sum + item.line_total, 0);
+  const eta = items.length ? Math.max(...items.map((i) => i.eta_minutes)) : null;
+  return {
+    restaurant: restaurant
+      ? { id: restaurant.id, name: restaurant.name, cuisine: restaurant.cuisine }
+      : null,
+    items,
+    item_count: items.reduce((sum, item) => sum + item.quantity, 0),
+    subtotal,
+    budget: user.budget,
+    over_budget: subtotal > user.budget,
+    over_high_value: subtotal > 2000,
+    eta_minutes: eta,
+    address_line: user.addressLine,
+  };
+}
+
+function cartHash(items: { dish_id: string; quantity: number }[], restaurantId: string | null) {
+  const body = `${restaurantId ?? ""}|${items
+    .map((i) => `${i.dish_id}:${i.quantity}`)
+    .sort()
+    .join(",")}`;
+  return createHash("sha256").update(body).digest("hex");
+}
+
+export async function addToCart(userId: string, dishId: string, quantity = 1) {
+  const user = await requireUser(userId);
+  const dish = await getDish(dishId);
+  const restaurant = await getRestaurant(dish.restaurant_id);
+  const accepting = restaurantAccepting(restaurant);
+  if (!accepting.ok) throw new CommerceError("RESTAURANT_CLOSED", accepting.reason ?? "Restaurant is closed");
+  if (restaurant.city !== user.city) {
+    throw new CommerceError("CITY_MISMATCH", `${restaurant.name} delivers in ${restaurant.city}, not ${user.city}`);
+  }
+  if (!dietAllows(user.diet, dish)) {
+    throw new CommerceError("DIET_BLOCKED", `${dish.name} does not match your ${user.diet} diet`);
+  }
+  const hits = allergenHits(dish, user.allergens);
+  if (hits.length) {
+    throw new CommerceError("ALLERGEN_BLOCKED", `${dish.name} contains ${hits.join(", ")}, which is on your allergen list`);
+  }
+
+  const qty = Math.round(quantity);
+  await sql("insert into carts (user_id) values ($1) on conflict do nothing", [userId]);
+  const current = await viewCart(userId);
+
+  if (qty <= 0) {
+    await sql("delete from cart_items where user_id = $1 and dish_id = $2", [userId, dishId]);
+    const left = await cartRows(userId);
+    if (left.length === 0) {
+      await sql("update carts set restaurant_id = null, updated_at = $2 where user_id = $1", [
+        userId,
+        now().toISOString(),
+      ]);
+    }
+    return { ...(await viewCart(userId)), removed: dishId };
+  }
+
+  if (qty > 20) throw new CommerceError("BAD_QUANTITY", "Quantity must be between 1 and 20");
+
+  let replaced = false;
+  if (current.restaurant && current.restaurant.id !== restaurant.id) {
+    await sql("delete from cart_items where user_id = $1", [userId]);
+    replaced = true;
+  }
+
+  await sql(
+    `insert into cart_items (user_id, dish_id, quantity) values ($1,$2,$3)
+     on conflict (user_id, dish_id) do update set quantity = cart_items.quantity + excluded.quantity`,
+    [userId, dishId, qty],
+  );
+  const updated = await sql<{ quantity: number }>(
+    "select quantity from cart_items where user_id = $1 and dish_id = $2",
+    [userId, dishId],
+  );
+  if (Number(updated[0]?.quantity ?? 0) > 20) {
+    await sql("update cart_items set quantity = 20 where user_id = $1 and dish_id = $2", [userId, dishId]);
+  }
+  await sql("update carts set restaurant_id = $2, updated_at = $3 where user_id = $1", [
+    userId,
+    restaurant.id,
+    now().toISOString(),
+  ]);
+  const cart = await viewCart(userId);
+  return { ...cart, added: { dish_id: dish.id, name: dish.name, quantity: qty }, cart_replaced: replaced };
+}
+
+export async function setCartQuantity(userId: string, dishId: string, quantity: number) {
+  await requireUser(userId);
+  if (quantity <= 0) return addToCart(userId, dishId, 0);
+  const existing = await sql<{ quantity: number }>(
+    "select quantity from cart_items where user_id = $1 and dish_id = $2",
+    [userId, dishId],
+  );
+  if (!existing[0]) return addToCart(userId, dishId, quantity);
+  const delta = quantity - Number(existing[0].quantity);
+  if (delta === 0) return viewCart(userId);
+  if (delta > 0) return addToCart(userId, dishId, delta);
+  await sql("update cart_items set quantity = $3 where user_id = $1 and dish_id = $2", [
+    userId,
+    dishId,
+    quantity,
+  ]);
+  return viewCart(userId);
+}
+
+export async function clearCart(userId: string) {
+  await sql("delete from cart_items where user_id = $1", [userId]);
+  await sql("update carts set restaurant_id = null, updated_at = $2 where user_id = $1", [
+    userId,
+    now().toISOString(),
+  ]);
+  return viewCart(userId);
+}
+
+export async function previewOrder(userId: string, acknowledgeHighValue = false) {
+  const user = await requireUser(userId);
+  const cart = await viewCart(userId);
+  if (!cart.items.length || !cart.restaurant) {
+    throw new CommerceError("EMPTY_CART", "Your cart is empty");
+  }
+  const restaurant = await getRestaurant(cart.restaurant.id);
+  const accepting = restaurantAccepting(restaurant);
+  if (!accepting.ok) throw new CommerceError("RESTAURANT_CLOSED", accepting.reason ?? "Restaurant is closed");
+
+  for (const item of cart.items) {
+    const dish = await getDish(item.dish_id);
+    if (!dietAllows(user.diet, dish) || allergenHits(dish, user.allergens).length) {
+      throw new CommerceError("CART_UNSAFE", `${item.name} no longer matches your diet or allergen profile`);
+    }
+  }
+
+  const highValue = cart.subtotal > 2000 || cart.subtotal > user.budget;
+  const placeable = !highValue || acknowledgeHighValue;
+  const id = `cfm_${randomBytes(9).toString("hex")}`;
+  const expires = new Date(now().getTime() + 15 * 60 * 1000);
+  const snapshot = {
+    restaurant: cart.restaurant,
+    items: cart.items,
+    subtotal: cart.subtotal,
+    eta_minutes: cart.eta_minutes,
+    address_line: user.addressLine,
+    diet: user.diet,
+    allergens: user.allergens,
+  };
+  await sql(
+    `insert into confirmations
+      (id, user_id, cart_hash, total, high_value_required, high_value_acked, snapshot, expires_at)
+     values ($1,$2,$3,$4,$5,$6,$7::jsonb,$8)`,
+    [
+      id,
+      userId,
+      cartHash(cart.items, cart.restaurant.id),
+      cart.subtotal,
+      highValue,
+      highValue ? acknowledgeHighValue : true,
+      JSON.stringify(snapshot),
+      expires.toISOString(),
+    ],
+  );
+
+  return {
+    confirmation_id: id,
+    expires_at: expires.toISOString(),
+    placeable,
+    needs_high_value_ack: highValue && !acknowledgeHighValue,
+    high_value_reason: highValue
+      ? cart.subtotal > 2000
+        ? `This order is ₹${cart.subtotal}, above ₹2,000. Confirm again to place it.`
+        : `This order is ₹${cart.subtotal}, above your ₹${user.budget} budget. Confirm again to place it.`
+      : null,
+    restaurant: cart.restaurant,
+    items: cart.items,
+    subtotal: cart.subtotal,
+    eta_minutes: cart.eta_minutes,
+    address_line: user.addressLine,
+    diet: user.diet,
+    allergens: user.allergens,
+  };
+}
+
+const STATUS_FLOW = ["PLACED", "ACCEPTED", "PREPARING", "OUT_FOR_DELIVERY", "DELIVERED"] as const;
+
+function simulatedStatus(placedAt: Date, cancelledAt: Date | null, at = now()) {
+  if (cancelledAt) return "CANCELLED";
+  const elapsed = Math.max(0, at.getTime() - placedAt.getTime());
+  if (elapsed < 15_000) return "PLACED";
+  if (elapsed < 40_000) return "ACCEPTED";
+  if (elapsed < 80_000) return "PREPARING";
+  if (elapsed < 130_000) return "OUT_FOR_DELIVERY";
+  return "DELIVERED";
+}
+
+export async function placeOrder(userId: string, confirmationId: string) {
+  const user = await requireUser(userId);
+  if (!confirmationId?.trim()) {
+    throw new CommerceError("CONFIRMATION_REQUIRED", "place_order needs a confirmation id from preview_order");
+  }
+  const rows = await sql<{
+    id: string;
+    user_id: string;
+    cart_hash: string;
+    total: number;
+    high_value_required: boolean;
+    high_value_acked: boolean;
+    expires_at: string;
+    used_at: string | null;
+  }>("select * from confirmations where id = $1", [confirmationId]);
+  const confirmation = rows[0];
+  if (!confirmation || confirmation.user_id !== userId) {
+    throw new CommerceError("CONFIRMATION_INVALID", "That confirmation id is not valid for this user");
+  }
+  if (confirmation.used_at) {
+    throw new CommerceError("CONFIRMATION_USED", "That confirmation id was already used");
+  }
+  if (new Date(confirmation.expires_at).getTime() < now().getTime()) {
+    throw new CommerceError("CONFIRMATION_EXPIRED", "That confirmation id has expired. Preview the order again.");
+  }
+  if (confirmation.high_value_required && !confirmation.high_value_acked) {
+    throw new CommerceError(
+      "HIGH_VALUE_ACK_REQUIRED",
+      "Orders above ₹2,000 or above your budget need a second preview with acknowledge_high_value",
+    );
+  }
+
+  const cart = await viewCart(userId);
+  if (!cart.restaurant || !cart.items.length) {
+    throw new CommerceError("EMPTY_CART", "Your cart is empty");
+  }
+  const hash = cartHash(cart.items, cart.restaurant.id);
+  if (hash !== confirmation.cart_hash || cart.subtotal !== Number(confirmation.total)) {
+    throw new CommerceError("CART_CHANGED", "The cart changed after preview. Preview the order again.");
+  }
+  const restaurant = await getRestaurant(cart.restaurant.id);
+  const accepting = restaurantAccepting(restaurant);
+  if (!accepting.ok) throw new CommerceError("RESTAURANT_CLOSED", accepting.reason ?? "Restaurant is closed");
+
+  const orderId = `TW${randomBytes(4).toString("hex").toUpperCase()}`;
+  const placedAt = now();
+  await sql(
+    `insert into orders
+      (id, user_id, restaurant_id, status, total, eta_minutes, address_line, confirmation_id, placed_at)
+     values ($1,$2,$3,'PLACED',$4,$5,$6,$7,$8)`,
+    [
+      orderId,
+      userId,
+      restaurant.id,
+      cart.subtotal,
+      cart.eta_minutes ?? 30,
+      user.addressLine,
+      confirmationId,
+      placedAt.toISOString(),
+    ],
+  );
+  for (const item of cart.items) {
+    await sql(
+      `insert into order_items (order_id, dish_id, name, quantity, price, veg_type, allergens)
+       values ($1,$2,$3,$4,$5,$6,$7::jsonb)`,
+      [orderId, item.dish_id, item.name, item.quantity, item.price, item.veg_type, JSON.stringify(item.allergens)],
+    );
+  }
+  await sql("update confirmations set used_at = $2 where id = $1", [confirmationId, placedAt.toISOString()]);
+  await clearCart(userId);
+  await rememberOrder(userId, orderId, restaurant.name, cart.items.map((i) => i.name));
+  return trackOrder(userId, orderId);
+}
+
+async function rememberOrder(userId: string, orderId: string, restaurant: string, dishes: string[]) {
+  await sql(
+    `insert into chat_state (user_id, last_order_id, memory, updated_at)
+     values ($1,$2,$3::jsonb,$4)
+     on conflict (user_id) do update set last_order_id = excluded.last_order_id, memory = excluded.memory, updated_at = excluded.updated_at`,
+    [
+      userId,
+      orderId,
+      JSON.stringify({ usual_restaurant: restaurant, usual_dishes: dishes }),
+      now().toISOString(),
+    ],
+  );
+}
+
+export async function trackOrder(userId: string, orderId?: string) {
+  await requireUser(userId);
+  const rows = orderId
+    ? await sql<{
+        id: string;
+        user_id: string;
+        restaurant_id: string;
+        status: string;
+        total: number;
+        eta_minutes: number;
+        address_line: string;
+        placed_at: string;
+        cancelled_at: string | null;
+      }>("select * from orders where id = $1", [orderId])
+    : await sql<{
+        id: string;
+        user_id: string;
+        restaurant_id: string;
+        status: string;
+        total: number;
+        eta_minutes: number;
+        address_line: string;
+        placed_at: string;
+        cancelled_at: string | null;
+      }>("select * from orders where user_id = $1 order by created_seq desc nulls last, placed_at desc limit 1", [userId]);
+  const order = rows[0];
+  if (!order || order.user_id !== userId) {
+    throw new CommerceError("NOT_FOUND", "Order not found", 404);
+  }
+  const status = simulatedStatus(new Date(order.placed_at), order.cancelled_at ? new Date(order.cancelled_at) : null);
+  if (status !== order.status && order.status !== "CANCELLED") {
+    await sql("update orders set status = $2 where id = $1", [order.id, status]);
+  }
+  const restaurant = await getRestaurant(order.restaurant_id);
+  const items = await sql<{
+    dish_id: string;
+    name: string;
+    quantity: number;
+    price: number;
+    veg_type: string;
+    allergens: unknown;
+  }>("select dish_id, name, quantity, price, veg_type, allergens from order_items where order_id = $1", [order.id]);
+  return {
+    order_id: order.id,
+    status,
+    restaurant: { id: restaurant.id, name: restaurant.name },
+    items: items.map((item) => ({
+      dish_id: item.dish_id,
+      name: item.name,
+      quantity: Number(item.quantity),
+      price: Number(item.price),
+      veg_type: item.veg_type,
+      allergens: asList(item.allergens),
+    })),
+    total: Number(order.total),
+    eta_minutes: Number(order.eta_minutes),
+    address_line: order.address_line,
+    placed_at: order.placed_at,
+    timeline: STATUS_FLOW,
+  };
+}
+
+export async function cancelOrder(userId: string, orderId: string) {
+  const current = await trackOrder(userId, orderId);
+  if (current.status === "CANCELLED") return current;
+  if (current.status === "OUT_FOR_DELIVERY" || current.status === "DELIVERED") {
+    throw new CommerceError("CANNOT_CANCEL", `Order ${orderId} is already ${current.status.toLowerCase().replaceAll("_", " ")}`);
+  }
+  await sql("update orders set status = 'CANCELLED', cancelled_at = $2 where id = $1 and user_id = $3", [
+    orderId,
+    now().toISOString(),
+    userId,
+  ]);
+  return trackOrder(userId, orderId);
+}
+
+export async function listOrders(userId: string) {
+  const rows = await sql<{ id: string }>(
+    "select id from orders where user_id = $1 order by created_seq desc nulls last, placed_at desc limit 8",
+    [userId],
+  );
+  const orders = [];
+  for (const row of rows) orders.push(await trackOrder(userId, row.id));
+  return orders;
+}
+
+export async function usualOrder(userId: string) {
+  const rows = await sql<{ memory: { usual_restaurant?: string; usual_dishes?: string[] } | string }>(
+    "select memory from chat_state where user_id = $1",
+    [userId],
+  );
+  const memory = rows[0]?.memory;
+  if (!memory) return null;
+  const parsed = typeof memory === "string" ? (JSON.parse(memory) as { usual_restaurant?: string; usual_dishes?: string[] }) : memory;
+  if (!parsed.usual_dishes?.length) return null;
+  return parsed;
+}
