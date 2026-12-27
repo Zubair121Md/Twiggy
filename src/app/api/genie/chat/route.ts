@@ -1,7 +1,7 @@
 import { getUserById, issueSession, userFromRequest } from "@/lib/auth";
 import { rejectCrossSite } from "@/lib/http";
 import { llmConfig } from "@/lib/llm";
-import { parseRequest } from "@/lib/agent/parse";
+import { isAffirmative, isNegative, parseRequest } from "@/lib/agent/parse";
 import { runLlmAgent } from "@/lib/agent/llm-agent";
 import { runPlanner, type AgentInput, type AgentTurn } from "@/lib/agent/planner";
 import { saveMessage } from "@/lib/agent/state";
@@ -92,7 +92,9 @@ async function run(input: AgentInput): Promise<{ mode: "llm" | "planner"; turn: 
   if (config && action !== "group" && action !== "suggest") {
     try {
       const turn = await runLlmAgent(input, config);
-      return { mode: "llm", turn, cost: turn.cost };
+      // A yes or no is answered by the planner, even when a model is configured.
+      const rules = isAffirmative(input.text) || isNegative(input.text);
+      return { mode: rules ? "planner" : "llm", turn, cost: turn.cost };
     } catch (error) {
       const kind = error instanceof Error ? error.message : "The model request failed";
       const status = error && typeof error === "object" && "status" in error ? error.status : 0;
