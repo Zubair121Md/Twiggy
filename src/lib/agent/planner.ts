@@ -5,6 +5,7 @@ import { currentWeather, weatherPick } from "../weather";
 import { baseName, compareBy, nameMatches, searchTokens, type SortBy } from "../match";
 import { rupees } from "../money";
 import { mcpCaller, type ToolCall, type ToolTrace } from "../mcp-client";
+import { ALLERGEN_LIMIT } from "../commerce";
 import { DIET_LABEL, allergenLabel, type Diet, type UserProfile } from "../types";
 import { isAffirmative, isNegative, parseRequest, type Parsed } from "./parse";
 import { loadState, saveState, type ChatState, type Choice, type LastRequest } from "./state";
@@ -81,7 +82,7 @@ export type AgentInput = {
 };
 
 const MAX_QUANTITY = 20;
-const STRICTNESS: Record<Diet, number> = { nonveg: 0, eggetarian: 1, veg: 2, jain: 3 };
+const STRICTNESS: Record<Diet, number> = { nonveg: 0, eggetarian: 1, veg: 2, vegan: 3, jain: 3 };
 /** Words too common in dish names to count as "similar to what you asked for". */
 const WEAK_WORDS = new Set(["masala", "veg", "fried", "fry", "special", "large", "combo", "regular", "butter", "bowl", "dum"]);
 
@@ -257,6 +258,11 @@ export async function applyStatedLimits(ctx: Context) {
   }
   const scope = state.memory.scope ?? {};
   if (parsed.diet && STRICTNESS[parsed.diet] > STRICTNESS[scope.diet ?? ctx.user.diet]) scope.diet = parsed.diet;
+  if (parsed.vegan && ctx.user.diet !== "jain" && ctx.user.diet !== "vegan") {
+    const updated = await updateProfile(ctx.user.id, { diet: "vegan" });
+    if (updated) ctx.user = updated;
+    ctx.note += "I've set your diet to vegan. ";
+  }
   scope.avoid = [...new Set([...(scope.avoid ?? []), ...parsed.avoid])];
   // Asking for a dish by name again lifts an earlier "I don't want it".
   scope.unwanted = [...new Set([...(scope.unwanted ?? []), ...parsed.unwanted])].filter(
@@ -277,7 +283,8 @@ export async function applyStatedLimits(ctx: Context) {
 function notes(ctx: Context) {
   const { cannotVerify } = ctx.parsed;
   const unknown = dietOf(ctx) === "jain" ? cannotVerify.filter((word) => !/onion|garlic/.test(word)) : cannotVerify;
-  return ctx.note + (unknown.length ? `Twiggy's menus don't list ${listOf(unknown, "or")}, so I can't promise a dish is free of it. ` : "");
+  const allergyNote = ctx.user.allergens.length || dietOf(ctx) === "vegan" ? `${ALLERGEN_LIMIT} ` : "";
+  return ctx.note + allergyNote + (unknown.length ? `Twiggy's menus don't list ${listOf(unknown, "or")}, so I can't promise a dish is free of it. ` : "");
 }
 
 function dietOf(ctx: Context): Diet {
@@ -293,8 +300,10 @@ function lineProblem(ctx: Context, dish: { veg_type: string; allergens: string[]
   const fits =
     diet === "nonveg" ||
     (diet === "eggetarian" && dish.veg_type !== "nonveg") ||
-    ((diet === "veg" || diet === "jain") && dish.veg_type === "veg" && (diet !== "jain" || dish.jain_friendly !== false));
-  return fits ? null : `doesn't fit ${diet === "eggetarian" ? "an" : "a"} ${DIET_LABEL[diet]} diet`;
+    ((diet === "veg" || diet === "jain" || diet === "vegan") && dish.veg_type === "veg" && (diet !== "jain" || dish.jain_friendly !== false));
+  if (!fits) return `doesn't fit ${diet === "eggetarian" ? "an" : "a"} ${DIET_LABEL[diet]} diet`;
+  if (diet === "vegan" && (dish.allergens.includes("dairy") || dish.allergens.includes("egg"))) return "contains dairy or egg, which a vegan diet leaves out";
+  return null;
 }
 
 function friendProblem(ctx: Context, dish: { allergens: string[] }) {
@@ -340,8 +349,10 @@ async function find(ctx: Context, want: Want): Promise<{ hits: Hit[]; blocked: B
     max_eta_minutes: want.maxEta,
     min_spice: want.minSpice,
     max_spice: want.maxSpice,
-    veg_only: diet === "veg" || diet === "jain" ? true : undefined,
-    exclude_allergens: scope.avoid?.length ? scope.avoid : undefined,
+    veg_only: diet === "veg" || diet === "vegan" || diet === "jain" ? true : undefined,
+    exclude_allergens: [...new Set([...(scope.avoid ?? []), ...(diet === "vegan" ? ["dairy", "egg"] : [])])].length
+      ? [...new Set([...(scope.avoid ?? []), ...(diet === "vegan" ? ["dairy", "egg"] : [])])]
+      : undefined,
     sort_by: want.sortBy,
     limit: 20,
   };
@@ -419,7 +430,17 @@ function requestFrom(ctx: Context): LastRequest & { quantity: number } {
 }
 
 async function search(ctx: Context): Promise<AgentTurn> {
-  const { parsed, state } = ctx;
+  const { parsed, state, cart } = ctx;
+  if (parsed.diet && !parsed.dishes.length && !parsed.cuisine && !parsed.restaurant && !parsed.maxPrice && !parsed.maxSpice && !parsed.minSpice && cart.items.length) {
+    return previewAndAsk(ctx, `I'll keep this order ${DIET_LABEL[parsed.diet]}. Your cart still fits.`);
+  }
+  if (parsed.maxPrice && !parsed.dishes.length && !parsed.cuisine && !parsed.restaurant && cart.items.length) {
+    state.memory.last = { ...(state.memory.last ?? {}), maxPrice: parsed.maxPrice };
+    if (cart.subtotal > parsed.maxPrice) {
+      return previewAndAsk(ctx, `The budget is now ${rupees(parsed.maxPrice)}. Your cart is ${rupees(cart.subtotal)}, which is above that. The cart is unchanged.`);
+    }
+    return previewAndAsk(ctx, `The budget is now ${rupees(parsed.maxPrice)}. Your cart is still ${rupees(cart.subtotal)}, so I left it as it is.`);
+  }
   if (parsed.dishes.length > 1) return searchSeveral(ctx);
   const request = requestFrom(ctx);
   if (request.quantity > MAX_QUANTITY) return tooMany(ctx);
@@ -664,7 +685,18 @@ function lineFor(ctx: Context, name: string | null, what: string): CartLine | Ag
 
 async function changeQuantity(ctx: Context): Promise<AgentTurn> {
   const { parsed, cart } = ctx;
-  const change = parsed.quantityChange!;
+  if (parsed.partySize && cart.items.length === 1) {
+    const line = cart.items[0];
+    const problem = await setLine(ctx, line.dish_id, parsed.partySize);
+    if (problem) return stay(ctx, `${problem}.`);
+    const over = ctx.cart.subtotal > (ctx.state.memory.last?.maxPrice ?? ctx.user.budget);
+    return previewAndAsk(ctx, `Party size is now ${parsed.partySize}, so the cart is ${parsed.partySize} × ${baseName(line.name)}.${over ? " That total is above the budget you set." : ""}`);
+  }
+  if (parsed.partySize && cart.items.length !== 1) {
+    return ask(ctx, `Party size is now ${parsed.partySize}. Which dish should I change to that quantity?`);
+  }
+  const change = parsed.quantityChange;
+  if (!change) return ask(ctx, "How many should I put in the cart?");
   const name = parsed.target ?? parsed.dishes[0]?.query ?? null;
   if (!cart.items.length || (name && !linesNamed(cart, name).length)) {
     if (parsed.dishes.length) {

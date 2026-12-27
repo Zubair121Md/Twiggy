@@ -9,6 +9,7 @@ export type TurnResult = {
   orderId: string | null;
   awaitingConfirmation: boolean;
   user: User | null;
+  mode?: "llm" | "planner";
 };
 
 export class SignedOutError extends Error {}

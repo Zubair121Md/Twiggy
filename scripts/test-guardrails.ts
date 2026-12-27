@@ -63,6 +63,42 @@ async function main() {
   await big.client.close();
   await client.close();
 
+  const peanutUser = await newDiner({ diet: "veg", allergens: ["peanut"], city: "Bengaluru", budget: 800 });
+  const dabeli = await chat(peanutUser, "order dabeli");
+  check(!dabeli.cart.items.some((item) => /dabeli/i.test(item.name)), "a peanut allergy keeps Dabeli out of the cart");
+  check(/peanut/i.test(dabeli.reply), "the reply says why Dabeli was refused");
+
+  const later = await newDiner({ diet: "veg", allergens: [], city: "Bengaluru", budget: 800 });
+  await chat(later, "order dabeli");
+  const after = await chat(later, "I am allergic to peanuts");
+  check(!after.cart.items.some((item) => /dabeli/i.test(item.name)), "adding a peanut allergy removes Dabeli from the cart");
+
+  const vegan = await chat(await newDiner({ diet: "veg", city: "Bengaluru", budget: 800 }), "I want vegan food");
+  check(vegan.cart.items.every((item) => item.veg_type === "veg"), "a vegan request stays vegetarian");
+  check(/vegan|dairy|ingredient|cross-contact/i.test(vegan.reply), "a vegan reply does not claim the menu lists every ingredient");
+
+  const dairy = await newDiner({ diet: "nonveg", allergens: ["dairy"], city: "Bengaluru", budget: 800 });
+  const vegDairy = await chat(dairy, "vegetarian food");
+  check(vegDairy.cart.items.every((item) => item.veg_type === "veg"), "vegetarian plus a dairy allergy stays vegetarian");
+
+  const talk = await newDiner({ diet: "veg", allergens: ["peanut"], city: "Bengaluru", budget: 5000 });
+  const opened = await chat(talk, "Find food for two people under ₹2,000");
+  const kept = opened.cart.items[0]?.name;
+  const qty = opened.cart.items[0]?.quantity;
+  check(qty === 2, "food for two puts two in the cart");
+  const raised = await chat(talk, "Increase budget to ₹3,000");
+  check(/3,?000|3000/.test(raised.reply), "raising the budget is acknowledged");
+  check(raised.cart.items[0]?.name === kept && raised.cart.items[0]?.quantity === 2, "raising the budget leaves the cart alone");
+  const lowered = await chat(talk, "Reduce budget to ₹500");
+  check(/500/.test(lowered.reply), "lowering the budget is acknowledged");
+  check(lowered.cart.items[0]?.name === kept, "lowering the budget leaves the cart alone");
+  const party = await chat(talk, "Change party size from two to four");
+  check(party.cart.items[0]?.quantity === 4, "party size four updates the quantity");
+  check(party.cart.subtotal === (party.cart.items[0]?.line_total ?? 0), "the cart total matches the new quantity");
+  const profile = await fetch(`${(await import("./client")).base}/api/me`, { headers: { Authorization: `Bearer ${talk}` } });
+  const saved = (await profile.json()) as { user: { allergens: string[] } };
+  check(saved.user.allergens.includes("peanut"), "the peanut allergy is still on the profile");
+
   if (failures) {
     console.error(`${failures} guardrail checks failed`);
     process.exit(1);

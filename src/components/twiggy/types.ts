@@ -54,6 +54,7 @@ export { rupees } from "@/lib/money";
 
 export const DIETS = [
   { value: "veg", label: "Vegetarian" },
+  { value: "vegan", label: "Vegan" },
   { value: "jain", label: "Jain" },
   { value: "eggetarian", label: "Eggetarian" },
   { value: "nonveg", label: "Non-vegetarian" },

@@ -30,7 +30,8 @@ Open `http://127.0.0.1:43147`. Data is kept in `.pglite/`, so no database is nee
 | --- | --- |
 | `DATABASE_URL` | Postgres connection string. Required in production. |
 | `DATABASE_CA_CERT` | Optional. The database's CA certificate (PEM). Set it to verify the server certificate. |
-| `GROQ_API_KEY`, `OPENAI_API_KEY`, or `OPENROUTER_API_KEY` | Optional. Lets a language model choose the search and cart steps. |
+| `GROQ_API_KEY` | Optional. Calls Groq with `openai/gpt-oss-120b` unless `GROQ_MODEL` is set. The key stays on the server. |
+| `OPENAI_API_KEY` or `OPENROUTER_API_KEY` | Optional. Used only when `GROQ_API_KEY` is unset. |
 | `GENIE_PLANNER=1` | Uses the built-in planner even when a model key is set. |
 | `TWIGGY_NOW` | Pins the clock, for example `2026-12-25T13:00:00+05:30`. Order tracking stands still while it is set, so use it only for tests. |
 | `TWIGGY_ENFORCE_HOURS=0` | Ignores `open_hours`. Restaurants marked `is_open: false` stay closed. |
@@ -86,7 +87,9 @@ Claude Desktop, in `claude_desktop_config.json`:
 
 Without a model key, Genie runs on a **rule-based planner**. It costs nothing and gives the same answer every time, but it understands only the phrasing it was written for.
 
-With a key, the model searches and edits the cart. It has no tool for pricing or placing an order. Code shows the preview, reads the yes, and places the order in both modes. If the model fails or takes longer than 20 seconds, the planner answers instead.
+With a key, the model searches and edits the cart. It has no tool for pricing or placing an order. Code shows the preview, reads the yes, and places the order in both modes. If the model fails or takes longer than 20 seconds, the planner answers instead, and the reply says that the rules answered. The chat shows whether the last reply used the model or the rules. `/api/health` reports `genie: "model"` only when a key is configured. That does not by itself prove a model call succeeded.
+
+Vegan means a vegetarian dish with no dairy and no egg on the catalogue allergen list. The catalogue does not list every ingredient, and it does not record shared-kitchen contact.
 
 ## Tests
 
@@ -100,6 +103,7 @@ npm run test:agent       # whole conversations
 npm run eval             # the 40 dataset intents
 npm run test:guardrails  # allergen, diet, budget, confirmation, and planted instructions
 npm run test:group       # group orders and a weather suggestion
+npm run test:llm         # model client, with a mock server and no paid calls
 ```
 
 Set `TWIGGY_URL` to test another host. Each run creates new users there.
@@ -142,12 +146,14 @@ How to read these numbers:
 - Voice needs a browser with speech recognition, such as Chrome.
 - A group order is one cart and one payment, from the host. Two people cannot add the same dish as separate lines.
 - Weather comes from Open-Meteo, and from wttr.in if Open-Meteo refuses the request. If neither answers, Genie says so and asks what you want.
-- The language-model path has not been run against a live model in this repository's own checks. Without a key, Genie uses the planner.
+- Without a key, Genie uses the planner. A live Groq call needs `GROQ_API_KEY` on the server.
+- Menus list seven allergens. They do not list every ingredient, and they do not record cross-contact.
+- Claude Desktop and Cursor were not opened in the checks for this repository. MCP Inspector can call the same `/mcp` address.
 
 ## Deploy
 
 1. Create a Postgres database, for example on Supabase, and copy the pooled connection string.
-2. Import the repository into Vercel and set `DATABASE_URL`.
+2. Import the repository into Vercel and set `DATABASE_URL`. Set `GROQ_API_KEY` only if replies should use Groq.
 3. Deploy, then open `/api/health`. It should report 120 restaurants.
 4. Share the production address that Vercel shows on the project page. Links that Vercel makes for a single deployment can be locked behind a Vercel login unless you turn off **Deployment Protection** in the project settings.
 

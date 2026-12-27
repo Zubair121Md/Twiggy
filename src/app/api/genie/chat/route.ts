@@ -94,7 +94,12 @@ async function run(input: AgentInput): Promise<{ mode: "llm" | "planner"; turn: 
       const turn = await runLlmAgent(input, config);
       return { mode: "llm", turn, cost: turn.cost };
     } catch (error) {
-      console.error("Model turn failed, using the planner", error);
+      const kind = error instanceof Error ? error.message : "The model request failed";
+      console.error("Model turn failed, using the planner", kind);
+      const turn = await runPlanner(input);
+      turn.lead = `The model was unavailable, so this reply used the built-in rules. ${turn.lead}`;
+      turn.reply = `The model was unavailable, so this reply used the built-in rules. ${turn.reply}`;
+      return { mode: "planner", turn, cost: 0 };
     }
   }
   return { mode: "planner", turn: await runPlanner(input), cost: 0 };

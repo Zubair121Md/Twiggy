@@ -41,6 +41,16 @@ test("group orders and weather suggestions are read before a general list", () =
   assert.equal(parseRequest("suggest something").action, "suggest");
 });
 
+test("budget and party-size changes keep their numbers", () => {
+  const raised = parseRequest("Increase budget to ₹3,000");
+  assert.equal(raised.maxPrice, 3000);
+  assert.equal(raised.relax, null);
+  const party = parseRequest("Change party size from two to four");
+  assert.equal(party.partySize, 4);
+  assert.equal(party.action, "quantity");
+  assert.equal(parseRequest("I want vegan food").diet, "vegan");
+});
+
 test("reads limits", () => {
   const parsed = parseRequest("order something spicy under ₹300 that arrives in 30 minutes, no peanuts, I am vegetarian");
   assert.equal(parsed.action, "search");

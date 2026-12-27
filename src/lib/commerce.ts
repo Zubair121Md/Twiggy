@@ -25,21 +25,26 @@ export class CommerceError extends Error {
   }
 }
 
-function asList(value: unknown): string[] {
+function allergenList(value: unknown): string[] | null {
   if (Array.isArray(value)) return value.map(String);
   if (typeof value === "string") {
     try {
       const parsed = JSON.parse(value) as unknown;
-      return Array.isArray(parsed) ? parsed.map(String) : [];
+      return Array.isArray(parsed) ? parsed.map(String) : null;
     } catch {
-      return [];
+      return null;
     }
   }
-  return [];
+  return null;
+}
+
+function asList(value: unknown): string[] {
+  return allergenList(value) ?? [];
 }
 
 function dishFrom(row: DishRow & { allergens: unknown }): DishRow {
-  return { ...row, allergens: asList(row.allergens), jain_friendly: Boolean(row.jain_friendly) };
+  const allergens = allergenList(row.allergens);
+  return { ...row, allergens: allergens ?? [], allergens_known: allergens !== null, jain_friendly: Boolean(row.jain_friendly) };
 }
 
 function restaurantFrom(row: RestaurantRow): RestaurantRow {
@@ -48,6 +53,7 @@ function restaurantFrom(row: RestaurantRow): RestaurantRow {
 
 export function dietAllows(diet: Diet, dish: DishRow) {
   if (diet === "veg") return dish.veg_type === "veg";
+  if (diet === "vegan") return dish.veg_type === "veg" && !dish.allergens.includes("dairy") && !dish.allergens.includes("egg");
   if (diet === "jain") return dish.veg_type === "veg" && dish.jain_friendly;
   if (diet === "eggetarian") return dish.veg_type === "veg" || dish.veg_type === "egg";
   return true;
@@ -57,6 +63,10 @@ export function allergenHits(dish: DishRow, allergens: string[]) {
   const blocked = new Set(allergens);
   return dish.allergens.filter((a) => blocked.has(a));
 }
+
+/** The catalogue lists dairy, egg, gluten, peanut, shellfish, soy, and tree nut. It does not list every ingredient or shared-kitchen contact. */
+export const ALLERGEN_LIMIT =
+  "Twiggy lists only dairy, egg, gluten, peanut, shellfish, soy, and tree nut. It does not record other ingredients or shared-kitchen contact, so I can't promise a dish is free of cross-contact.";
 
 export function restaurantAccepting(restaurant: RestaurantRow) {
   if (!restaurant.is_open) {
@@ -219,6 +229,7 @@ function blockReasons(diet: Diet, avoid: string[], dish: DishRow) {
   if (!dietAllows(diet, dish)) reasons.push(`does not fit ${diet === "eggetarian" ? "an" : "a"} ${DIET_LABEL[diet]} diet`);
   const hits = allergenHits(dish, avoid);
   if (hits.length) reasons.push(`contains ${hits.map(allergenLabel).join(" and ")}`);
+  if (avoid.length && dish.allergens_known === false) reasons.push("has no allergen list, so it can't be checked");
   return reasons;
 }
 
@@ -382,6 +393,9 @@ export async function addToCart(userId: string, dishId: string, quantity = 1, op
     if (hits.length) {
       throw new CommerceError("ALLERGEN_BLOCKED", `${dish.name} contains ${hits.map(allergenLabel).join(", ")}, which is on your allergen list`);
     }
+    if (user.allergens.length && dish.allergens_known === false) {
+      throw new CommerceError("ALLERGEN_UNKNOWN", `${dish.name} has no allergen list, so I can't check it against your allergies`);
+    }
   }
   const current = await viewCart(userId);
 
@@ -493,11 +507,31 @@ async function assertCartFits(user: UserProfile, items: { dish_id: string; name:
     // In a group each dish is checked against the diet of whoever added it. The host's allergens apply to every dish.
     const ownerId = eaters?.get(item.dish_id) ?? user.id;
     const owner = ownerId === user.id ? user : ((await getUserById(ownerId)) ?? user);
-    const unfit = !dietAllows(owner.diet, dish) || allergenHits(dish, owner.allergens).length > 0;
+    const unknown = dish.allergens_known === false && (owner.allergens.length > 0 || user.allergens.length > 0 || owner.diet === "vegan");
+    const unfit = !dietAllows(owner.diet, dish) || allergenHits(dish, owner.allergens).length > 0 || unknown;
     if (unfit || allergenHits(dish, user.allergens).length) {
       throw new CommerceError("CART_UNSAFE", `${item.name} no longer matches ${owner.id === user.id ? "your" : `${owner.name.split(" ")[0]}'s`} diet or allergen profile`);
     }
   }
+}
+
+/** Removes cart lines that no longer fit the profile. Checkout still rechecks anything left. */
+export async function dropUnsafeCart(user: UserProfile) {
+  const cart = await viewCart(user.id);
+  if (!cart.restaurant || !cart.items.length) return [];
+  const removed: string[] = [];
+  for (const item of cart.items) {
+    const dish = await getDish(item.dish_id);
+    const unknown = dish.allergens_known === false && (user.allergens.length > 0 || user.diet === "vegan");
+    const unfit = !dietAllows(user.diet, dish) || allergenHits(dish, user.allergens).length > 0 || unknown;
+    if (!unfit) continue;
+    await sql("delete from cart_items where user_id = $1 and dish_id = $2", [user.id, item.dish_id]);
+    removed.push(item.name);
+  }
+  if (removed.length && !(await viewCart(user.id)).items.length) {
+    await sql("update carts set restaurant_id = null where user_id = $1", [user.id]);
+  }
+  return removed;
 }
 
 export async function previewOrder(userId: string, acknowledgeHighValue = false) {

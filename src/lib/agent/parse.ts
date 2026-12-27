@@ -45,6 +45,9 @@ export type Parsed = {
   relax: "price" | "eta" | null;
   quantity: number | null;
   quantityChange: { set: number } | { more: number } | { times: number } | null;
+  /** People to feed, when the message changes party size without naming a new dish. */
+  partySize: number | null;
+  vegan: boolean;
   /** Diet stated in the message. Applies to this order, never loosens the profile. */
   diet: Diet | null;
   /** "I am allergic to…": saved to the profile. */
@@ -217,8 +220,8 @@ export function parseRequest(message: string): Parsed {
   else if (take(/\bjain\b/)) diet = "jain";
   else if (take(/\beggetarian\b/)) diet = "eggetarian";
   else if (take(/\bvegan\b/)) {
-    diet = "veg";
-    avoid.push("dairy");
+    diet = "vegan";
+    avoid.push("dairy", "egg");
   } else if (take(/\b(?:vegetarian|vegitarian|shakahari|pure veg|veg only|only veg|veg (?=food|meal|lunch|dinner|dish|option|please)|i am veg|i'm veg|im veg)\b/)) diet = "veg";
 
   let minSpice: number | null = null;
@@ -227,11 +230,13 @@ export function parseRequest(message: string): Parsed {
   else if (take(/\b(?:(?:extra |very |more )?spicy|spicier|teekha|mirchi)\b/)) minSpice = 4;
   const light = Boolean(take(/\blight(?:er)?\b/));
 
-  const relax = has(/\b(relax|increase|raise|ignore|forget|drop|remove)\b.*\b(budget|price)\b/)
-    ? "price"
-    : has(/\b(relax|increase|ignore|forget|drop|remove)\b.*\b(eta|time|minutes)\b/)
-      ? "eta"
-      : null;
+  const relax = maxPrice
+    ? null
+    : has(/\b(relax|increase|raise|ignore|forget|drop|remove)\b.*\b(budget|price)\b/)
+      ? "price"
+      : has(/\b(relax|increase|ignore|forget|drop|remove)\b.*\b(eta|time|minutes)\b/)
+        ? "eta"
+        : null;
 
   const sortBy: SortBy | null = has(/\b(cheap(?:er|est)?|sasta|lowest price|less expensive|costs? less)\b/)
     ? "price"
@@ -267,7 +272,9 @@ export function parseRequest(message: string): Parsed {
 
   const people = text.match(new RegExp(`\\bfor (?:us |all )?(${NUM})(?: (?:people|persons?|of us|friends))?\\b`))?.[1];
   const plates = text.match(new RegExp(`\\b(${HINDI}) (?:plates?|portions?|servings?|orders?)\\b`))?.[1];
-  const quantity = people ? toNumber(people) : plates ? toNumber(plates) : null;
+  const party = whole.match(new RegExp(`\\bparty size\\b.*?\\bto (${NUM})\\b|\\b(?:for|feed) (${NUM}) (?:people|persons?)\\b`));
+  const partySize = party ? toNumber(party[1] ?? party[2]) : people ? toNumber(people) : null;
+  const quantity = people ? toNumber(people) : plates ? toNumber(plates) : partySize;
 
   let quantityChange: Parsed["quantityChange"] = null;
   const set =
@@ -321,8 +328,9 @@ export function parseRequest(message: string): Parsed {
   else if (relax) action = "search";
   else if (has(/\b(?:remove|delete|drop|take out|hata(?:o| do)?|nikaal|get rid of)\b/)) action = "remove";
   else if (insteadOf >= 0 || has(/\binstead\b/)) action = "swap";
+  else if (partySize && /\bparty size\b/.test(text)) action = "quantity";
   else if (quantityChange && !(runs.length && cuisine)) action = "quantity";
-  else if (swapVerb >= 0) action = "swap";
+  else if (swapVerb >= 0 && !/\bparty size\b/.test(text) && !maxPrice) action = "swap";
   else if (has(/\bmake it\b/) && signals) action = "swap";
   else if (has(/\b(?:add|also|too|as well|bhi|along with)\b|^aur\b|^plus\b/) && signals && !has(/\btoo (?:much|spicy|expensive|slow|costly)\b/)) action = "add";
   else if (has(/\btoo (?:spicy|expensive|slow|costly|much)\b/)) action = "swap";
@@ -372,6 +380,8 @@ export function parseRequest(message: string): Parsed {
     relax,
     quantity,
     quantityChange,
+    partySize,
+    vegan: diet === "vegan",
     diet,
     allergicTo: [...new Set(allergicTo)],
     avoid: [...new Set(avoid)],

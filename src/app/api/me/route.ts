@@ -1,4 +1,5 @@
 import { issueSession, updateProfile, userFromRequest } from "@/lib/auth";
+import { dropUnsafeCart } from "@/lib/commerce";
 import { rejectCrossSite } from "@/lib/http";
 import { sql } from "@/lib/db";
 import { hashToken } from "@/lib/auth";
@@ -24,7 +25,8 @@ export async function PATCH(request: Request) {
   };
   try {
     const updated = await updateProfile(user.id, body);
-    return Response.json({ user: updated });
+    const removed = updated ? await dropUnsafeCart(updated) : [];
+    return Response.json({ user: updated, removed });
   } catch (error) {
     const message = error instanceof Error ? error.message : "Could not update profile";
     return Response.json({ error: message }, { status: 400 });

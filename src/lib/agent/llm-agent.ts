@@ -1,4 +1,4 @@
-import { estimateCost, type LlmConfig } from "../llm";
+import { completeChat, estimateCost, type LlmConfig } from "../llm";
 import { listMcpTools } from "../mcp-client";
 import { DIET_LABEL, allergenLabel } from "../types";
 import { isAffirmative, isNegative } from "./parse";
@@ -10,8 +10,6 @@ const MODEL_TOOLS = new Set(["search_restaurants", "get_menu", "add_to_cart", "v
 const MAX_STEPS = 8;
 
 export type LlmTurn = AgentTurn & { cost: number; promptTokens: number; completionTokens: number };
-
-type ModelMessage = { content?: string | null; tool_calls?: { id: string; function: { name: string; arguments: string } }[] };
 
 export async function runLlmAgent(input: AgentInput, config: LlmConfig): Promise<LlmTurn> {
   // A yes or no is never interpreted by the model.
@@ -36,26 +34,15 @@ export async function runLlmAgent(input: AgentInput, config: LlmConfig): Promise
   let orderId: string | null = null;
 
   for (let step = 0; step < MAX_STEPS; step++) {
-    const response = await fetch(`${config.baseUrl}/chat/completions`, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${config.apiKey}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ model: config.model, temperature: 0.2, messages, tools }),
-      signal: AbortSignal.timeout(20_000),
-    });
-    if (!response.ok) throw new Error(`Model request failed with ${response.status}`);
-    const body = (await response.json()) as {
-      usage?: { prompt_tokens?: number; completion_tokens?: number };
-      choices?: { message?: ModelMessage }[];
-    };
-    promptTokens += body.usage?.prompt_tokens ?? 0;
-    completionTokens += body.usage?.completion_tokens ?? 0;
-    const message = body.choices?.[0]?.message;
-    if (!message?.tool_calls?.length) {
-      answer = message?.content?.trim() ?? "";
+    const reply = await completeChat(config, { messages, tools });
+    promptTokens += reply.promptTokens;
+    completionTokens += reply.completionTokens;
+    if (!reply.toolCalls.length) {
+      answer = reply.content;
       break;
     }
-    messages.push({ role: "assistant", content: message.content ?? "", tool_calls: message.tool_calls });
-    for (const toolCall of message.tool_calls) {
+    messages.push({ role: "assistant", content: reply.content, tool_calls: reply.toolCalls });
+    for (const toolCall of reply.toolCalls) {
       const { name } = toolCall.function;
       let result: unknown;
       if (!MODEL_TOOLS.has(name)) {
@@ -73,12 +60,13 @@ export async function runLlmAgent(input: AgentInput, config: LlmConfig): Promise
   const changed = fingerprint(ctx.cart) !== before;
   const wasWaiting = ctx.state.pending === "confirm";
   let turn: AgentTurn;
+  const lead = safeLead(answer);
   if (ctx.cart.items.length && (changed || wasWaiting)) {
-    turn = await previewAndAsk(ctx, answer || "Here is your cart.");
+    turn = await previewAndAsk(ctx, lead || "Here is your cart.");
   } else {
     ctx.state.pending = "clarify";
     ctx.state.confirmationId = null;
-    turn = { ...say(ctx, answer || "What would you like to eat?"), askedQuestion: !answer || answer.includes("?"), orderId };
+    turn = { ...say(ctx, lead || "What would you like to eat?"), askedQuestion: !lead || lead.includes("?"), orderId };
   }
   await saveState(ctx.user.id, ctx.state);
   return { ...turn, cost: estimateCost(config, promptTokens, completionTokens), promptTokens, completionTokens };
@@ -92,7 +80,8 @@ function withLimits(ctx: Context, name: string, args: Record<string, unknown>) {
   return {
     ...args,
     ...(avoid.length || asked.length ? { exclude_allergens: [...new Set([...asked, ...avoid])] } : {}),
-    ...(diet === "veg" || diet === "jain" ? { veg_only: true } : {}),
+    ...(diet === "veg" || diet === "vegan" || diet === "jain" ? { veg_only: true } : {}),
+    ...(diet === "vegan" ? { exclude_allergens: [...new Set([...asked, ...avoid, "dairy", "egg"])] } : {}),
   };
 }
 
@@ -107,6 +96,14 @@ function parseArguments(raw: string): Record<string, unknown> {
   } catch {
     return {};
   }
+}
+
+/** The model must not tell the diner an order is placed. Only place_order can do that. */
+function safeLead(answer: string) {
+  if (/\b(order (?:is |has been )?placed|i(?:'ve| have) (?:placed|ordered)|booked)\b/i.test(answer)) {
+    return "I can show the price, and I order only after you say yes.";
+  }
+  return answer;
 }
 
 function systemPrompt({ user, state }: Context) {

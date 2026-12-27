@@ -91,7 +91,7 @@ export async function createUser(input: {
   addressLine?: string;
 }) {
   const diet = normalizeDiet(input.diet);
-  if (!diet) throw new Error("Diet must be veg, jain, eggetarian, or nonveg");
+  if (!diet) throw new Error("Diet must be veg, vegan, jain, eggetarian, or nonveg");
   if (!isCity(input.city)) throw new Error("City must be one of the six Twiggy cities");
   const email = input.email.trim().toLowerCase();
   if (!email.includes("@")) throw new Error("Enter a valid email");
@@ -154,7 +154,7 @@ export async function updateProfile(
   const current = await getUserById(userId);
   if (!current) throw new Error("User not found");
   const diet = patch.diet ? normalizeDiet(patch.diet) : current.diet;
-  if (!diet) throw new Error("Diet must be veg, jain, eggetarian, or nonveg");
+  if (!diet) throw new Error("Diet must be veg, vegan, jain, eggetarian, or nonveg");
   const city = patch.city ?? current.city;
   if (!isCity(city)) throw new Error("City must be one of the six Twiggy cities");
   const center = CITY_CENTERS[city];
@@ -241,7 +241,7 @@ export async function createEvalUser(profile: {
   budget?: number;
 }) {
   const diet = normalizeDiet(profile.diet ?? "veg");
-  if (!diet) throw new Error("Diet must be veg, jain, eggetarian, or nonveg");
+  if (!diet) throw new Error("Diet must be veg, vegan, jain, eggetarian, or nonveg");
   const cityInput = profile.city?.trim() || "Bengaluru";
   const city = canonicalCity(cityInput);
   if (!city) throw new Error("City must be one of the six Twiggy cities");

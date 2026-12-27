@@ -101,7 +101,9 @@ async function main() {
   const again = (await changing.call("preview_order")).data.confirmation_id;
   await editProfile(late, { allergens: ["peanut"] });
   const unsafe = await changing.call("place_order", { confirmation_id: again });
-  check(unsafe.isError && unsafe.data.code === "CART_UNSAFE", "an allergy added after the preview stops the order");
+  const left = await changing.call("view_cart");
+  check(unsafe.isError && left.data.items.length === 0, "an allergy added after the preview stops the order");
+  await changing.call("add_to_cart", { dish_id: safe.id, quantity: 1 });
   await editProfile(late, { allergens: [], city: "Pune" });
   const away = await changing.call("preview_order");
   check(away.isError && away.data.code === "CITY_MISMATCH", "a cart from the old city is refused after a move");

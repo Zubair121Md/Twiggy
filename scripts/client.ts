@@ -10,7 +10,7 @@ export type Line = { dish_id: string; name: string; quantity: number; allergens:
 export type Turn = {
   reply: string;
   trace: { tool: string; args: Record<string, unknown>; isError: boolean; summary: string }[];
-  cart: { items: Line[]; subtotal: number; restaurant: { name: string } | null };
+  cart: { items: (Line & { line_total: number })[]; subtotal: number; restaurant: { name: string } | null };
   orderId: string | null;
   askedQuestion: boolean;
   awaitingConfirmation: boolean;

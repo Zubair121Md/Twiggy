@@ -1,4 +1,4 @@
-export type Diet = "veg" | "jain" | "eggetarian" | "nonveg";
+export type Diet = "veg" | "jain" | "vegan" | "eggetarian" | "nonveg";
 
 export type UserProfile = {
   id: string;
@@ -35,6 +35,8 @@ export type DishRow = {
   jain_friendly: boolean;
   spice_level: number;
   allergens: string[];
+  /** False when the catalogue row has no readable allergen list. */
+  allergens_known?: boolean;
   price: number;
   prep_minutes: number;
   rating: number;
@@ -50,11 +52,12 @@ export const ALLERGENS = [
   "tree_nut",
 ] as const;
 
-export const DIETS: Diet[] = ["veg", "jain", "eggetarian", "nonveg"];
+export const DIETS: Diet[] = ["veg", "vegan", "jain", "eggetarian", "nonveg"];
 
 export function normalizeDiet(value: string): Diet | null {
   const v = value.trim().toLowerCase().replace(/[_\s-]/g, "");
   if (v === "veg" || v === "vegetarian") return "veg";
+  if (v === "vegan") return "vegan";
   if (v === "jain") return "jain";
   if (v === "eggetarian" || v === "egg") return "eggetarian";
   if (v === "nonveg" || v === "nonvegetarian") return "nonveg";
@@ -63,6 +66,7 @@ export function normalizeDiet(value: string): Diet | null {
 
 export const DIET_LABEL: Record<Diet, string> = {
   veg: "vegetarian",
+  vegan: "vegan",
   jain: "Jain",
   eggetarian: "eggetarian",
   nonveg: "non-vegetarian",

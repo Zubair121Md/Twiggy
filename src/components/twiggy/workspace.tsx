@@ -31,6 +31,7 @@ export function Workspace({ user, onUser, onSignedOut }: Props) {
   const [cartBusy, setCartBusy] = useState(false);
   const [cartOpen, setCartOpen] = useState(false);
   const [profileOpen, setProfileOpen] = useState(false);
+  const [mode, setMode] = useState<"rules" | "model" | null>(null);
 
   const load = useCallback(async () => {
     try {
@@ -104,6 +105,7 @@ export function Workspace({ user, onUser, onSignedOut }: Props) {
         }
       }
       patch(() => ({ content: turn.lead, preview: turn.preview, orderId: turn.orderId, choices: turn.choices, waiting: turn.awaitingConfirmation }));
+      if (turn.mode === "llm" || turn.mode === "planner") setMode(turn.mode === "llm" ? "model" : "rules");
       if (spoken) speak(turn.reply);
     } catch (problem) {
       if (problem instanceof SignedOutError) return onSignedOut();
@@ -211,6 +213,7 @@ export function Workspace({ user, onUser, onSignedOut }: Props) {
                 <span>View cart</span>
               </Button>
             )}
+            {mode && <p className="px-1 text-xs text-muted-foreground">{mode === "model" ? "This reply used the language model." : "This reply used the built-in rules."}</p>}
             <Composer busy={busy} onSend={(text, spoken) => void send(text, spoken)} />
           </div>
         </main>
