@@ -1,10 +1,16 @@
+import { describeStep } from "./agent/describe";
+
 export type ToolTrace = {
   tool: string;
   args: Record<string, unknown>;
   result: unknown;
   isError: boolean;
   ms: number;
+  /** One plain sentence for the chat, such as "Added 2 × Masala Dosa". */
+  summary: string;
 };
+
+export type ToolCall = (name: string, args?: Record<string, unknown>) => Promise<{ result: unknown; isError: boolean }>;
 
 let rpc = 1;
 
@@ -65,15 +71,33 @@ function parseRpc(raw: string): { result?: unknown; error?: unknown } {
   return JSON.parse(last) as { result?: unknown; error?: unknown };
 }
 
-export async function tracedCall(
-  origin: string,
-  token: string,
-  trace: ToolTrace[],
-  name: string,
-  args: Record<string, unknown> = {},
-) {
-  const started = Date.now();
-  const { result, isError } = await callMcpTool(origin, token, name, args);
-  trace.push({ tool: name, args, result, isError, ms: Date.now() - started });
-  return { result, isError };
+/** Runs tools over MCP, records each one, and reports it as soon as it finishes. */
+export function mcpCaller(origin: string, token: string, onStep?: (step: ToolTrace) => void) {
+  const trace: ToolTrace[] = [];
+  const call: ToolCall = async (name, args = {}) => {
+    const started = Date.now();
+    const { result, isError } = await callMcpTool(origin, token, name, args);
+    const step = { tool: name, args, result, isError, ms: Date.now() - started, summary: describeStep(name, args, result, isError) };
+    trace.push(step);
+    onStep?.(step);
+    return { result, isError };
+  };
+  return { trace, call };
+}
+
+/** The server's own tool definitions, so the model gets the real schemas. */
+export async function listMcpTools(origin: string, token: string) {
+  const response = await fetch(`${origin}/mcp`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${token}`,
+      "Content-Type": "application/json",
+      Accept: "application/json, text/event-stream",
+    },
+    body: JSON.stringify({ jsonrpc: "2.0", id: rpc++, method: "tools/list", params: {} }),
+  });
+  const payload = parseRpc(await response.text());
+  const tools = (payload.result as { tools?: { name: string; description?: string; inputSchema: unknown }[] } | undefined)?.tools;
+  if (!tools) throw new Error("MCP tools/list failed");
+  return tools;
 }

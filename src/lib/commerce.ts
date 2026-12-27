@@ -1,9 +1,19 @@
+import { rupees } from "./money";
 import { createHash, randomBytes } from "node:crypto";
-import { sql } from "./db";
+import { sql, transaction } from "./db";
 import { now, withinOpenHours } from "./clock";
 import { canonicalCity, deliveryEta, haversineKm } from "./geo";
-import type { Diet, DishRow, RestaurantRow, UserProfile } from "./types";
+import {
+  DIET_LABEL,
+  allergenLabel,
+  normalizeAllergens,
+  type Diet,
+  type DishRow,
+  type RestaurantRow,
+  type UserProfile,
+} from "./types";
 import { getUserById } from "./auth";
+import { baseName, compareBy, nameMatches, searchTokens, type SortBy } from "./match";
 
 export class CommerceError extends Error {
   code: string;
@@ -83,75 +93,95 @@ function distanceFor(user: UserProfile, restaurant: RestaurantRow) {
   return haversineKm(user.lat, user.lng, restaurant.lat, restaurant.lng);
 }
 
-export async function searchRestaurants(
-  userId: string,
-  filters: {
-    query?: string;
-    city?: string;
-    cuisine?: string;
-    veg_only?: boolean;
-    max_price?: number;
-    min_rating?: number;
-    max_eta_minutes?: number;
-    open_only?: boolean;
-    limit?: number;
-  },
-) {
+export type SearchFilters = {
+  query?: string;
+  city?: string;
+  cuisine?: string;
+  veg_only?: boolean;
+  exclude_allergens?: string[];
+  max_price?: number;
+  min_spice?: number;
+  max_spice?: number;
+  min_rating?: number;
+  max_eta_minutes?: number;
+  open_only?: boolean;
+  sort_by?: SortBy;
+  limit?: number;
+};
+
+export async function searchRestaurants(userId: string, filters: SearchFilters) {
   const user = await requireUser(userId);
   const city = filters.city?.trim() ? canonicalCity(filters.city) ?? filters.city.trim() : user.city;
-  const restaurants = (await sql<RestaurantRow>("select * from restaurants where city = $1", [city])).map(
-    restaurantFrom,
-  );
-  const dishes = (
-    await sql<DishRow>(
-      `select d.* from dishes d join restaurants r on r.id = d.restaurant_id where r.city = $1`,
-      [city],
-    )
-  ).map(dishFrom);
+  const [restaurantRows, dishRows] = await Promise.all([
+    sql<RestaurantRow>("select * from restaurants where city = $1", [city]),
+    sql<DishRow>("select d.* from dishes d join restaurants r on r.id = d.restaurant_id where r.city = $1", [city]),
+  ]);
+  const menus = new Map<string, DishRow[]>();
+  for (const dish of dishRows.map(dishFrom)) {
+    menus.set(dish.restaurant_id, [...(menus.get(dish.restaurant_id) ?? []), dish]);
+  }
 
-  const query = filters.query?.trim().toLowerCase() ?? "";
+  const tokens = searchTokens(filters.query ?? "");
   const cuisine = filters.cuisine?.trim().toLowerCase() ?? "";
-  const openOnly = filters.open_only !== false;
   const limit = Math.min(Math.max(filters.limit ?? 8, 1), 20);
+  const sortBy = filters.sort_by ?? "rating";
+  const avoid = [...new Set([...user.allergens, ...normalizeAllergens(filters.exclude_allergens ?? [])])];
 
   const results = [];
-  for (const restaurant of restaurants) {
+  let blockedCount = 0;
+  const blocked = new Map<string, { name: string; cuisine: string; reasons: string[] }>();
+
+  for (const restaurant of restaurantRows.map(restaurantFrom)) {
     if (cuisine && restaurant.cuisine.toLowerCase() !== cuisine) continue;
     if (filters.min_rating && restaurant.rating < filters.min_rating) continue;
     const accepting = restaurantAccepting(restaurant);
-    if (openOnly && !accepting.ok) continue;
-    if (query) {
-      const hay = `${restaurant.name} ${restaurant.cuisine} ${restaurant.id}`.toLowerCase();
-      const dishHit = dishes.some(
-        (d) => d.restaurant_id === restaurant.id && d.name.toLowerCase().includes(query),
-      );
-      if (!hay.includes(query) && !dishHit) continue;
+    if (filters.open_only !== false && !accepting.ok) continue;
+
+    const menu = menus.get(restaurant.id) ?? [];
+    let matchedOn: "dish" | "restaurant" | "all" = "all";
+    let candidates = menu;
+    if (tokens.length) {
+      candidates = menu.filter((dish) => nameMatches(dish.name, tokens));
+      matchedOn = "dish";
+      if (!candidates.length && nameMatches(`${restaurant.name} ${restaurant.cuisine} ${restaurant.id}`, tokens)) {
+        candidates = menu;
+        matchedOn = "restaurant";
+      }
+      if (!candidates.length) continue;
     }
 
     const km = distanceFor(user, restaurant);
-    const matching = dishes
-      .filter((d) => d.restaurant_id === restaurant.id)
-      .filter((d) => (filters.veg_only || user.diet === "veg" || user.diet === "jain" ? dietAllows(user.diet === "nonveg" && filters.veg_only ? "veg" : user.diet, d) : true))
-      .filter((d) => dietAllows(user.diet, d))
-      .filter((d) => allergenHits(d, user.allergens).length === 0)
-      .filter((d) => (filters.max_price ? d.price <= filters.max_price : true))
-      .filter((d) => (query ? d.name.toLowerCase().includes(query) || restaurant.name.toLowerCase().includes(query) : true))
-      .map((d) => ({
-        id: d.id,
-        name: d.name,
-        price: d.price,
-        spice_level: d.spice_level,
-        veg_type: d.veg_type,
-        jain_friendly: d.jain_friendly,
-        allergens: d.allergens,
-        rating: d.rating,
-        eta_minutes: deliveryEta(d.prep_minutes, km),
-      }))
-      .filter((d) => (filters.max_eta_minutes ? d.eta_minutes <= filters.max_eta_minutes : true))
-      .sort((a, b) => b.rating - a.rating);
-
-    if (matching.length === 0) continue;
-    const eta = Math.min(...matching.map((d) => d.eta_minutes));
+    const matching = [];
+    for (const dish of candidates) {
+      const reasons = blockReasons(user.diet, avoid, dish);
+      if (filters.veg_only && dish.veg_type !== "veg" && dietAllows(user.diet, dish)) reasons.push("is not vegetarian");
+      if (reasons.length) {
+        if (matchedOn === "dish" || (cuisine && matchedOn === "all")) {
+          blockedCount += 1;
+          const name = baseName(dish.name);
+          if (!blocked.has(name)) blocked.set(name, { name, cuisine: restaurant.cuisine, reasons: [...new Set(reasons)] });
+        }
+        continue;
+      }
+      const eta = deliveryEta(dish.prep_minutes, km);
+      if (filters.max_price != null && dish.price > filters.max_price) continue;
+      if (filters.min_spice != null && dish.spice_level < filters.min_spice) continue;
+      if (filters.max_spice != null && dish.spice_level > filters.max_spice) continue;
+      if (filters.max_eta_minutes != null && eta > filters.max_eta_minutes) continue;
+      matching.push({
+        id: dish.id,
+        name: dish.name,
+        price: dish.price,
+        spice_level: dish.spice_level,
+        veg_type: dish.veg_type,
+        jain_friendly: dish.jain_friendly,
+        allergens: dish.allergens,
+        rating: Number(dish.rating),
+        eta_minutes: eta,
+      });
+    }
+    if (!matching.length) continue;
+    matching.sort((a, b) => compareBy(sortBy, a, b));
     results.push({
       id: restaurant.id,
       name: restaurant.name,
@@ -163,86 +193,33 @@ export async function searchRestaurants(
       accepting_orders: accepting.ok,
       closed_reason: accepting.reason,
       distance_km: Math.round(km * 10) / 10,
-      eta_minutes: eta,
-      matching_dishes: matching.slice(0, 4),
+      eta_minutes: Math.min(...matching.map((dish) => dish.eta_minutes)),
+      matched_on: matchedOn,
+      matching_dishes: matching.slice(0, 5),
     });
   }
 
-  results.sort((a, b) => b.rating - a.rating || a.eta_minutes - b.eta_minutes);
+  results.sort(
+    (a, b) =>
+      Number(a.matched_on === "restaurant") - Number(b.matched_on === "restaurant") ||
+      (sortBy === "rating"
+        ? b.rating - a.rating || a.eta_minutes - b.eta_minutes
+        : compareBy(sortBy, a.matching_dishes[0], b.matching_dishes[0])),
+  );
   return {
     city,
     count: results.length,
     restaurants: results.slice(0, limit),
+    blocked_by_profile: { count: blockedCount, examples: [...blocked.values()].slice(0, 5) },
   };
 }
 
-export async function searchDishes(
-  userId: string,
-  filters: {
-    query?: string;
-    cuisine?: string;
-    restaurant_id?: string;
-    min_spice?: number;
-    max_spice?: number;
-    max_price?: number;
-    max_eta_minutes?: number;
-    limit?: number;
-  },
-) {
-  const user = await requireUser(userId);
-  const restaurants = (await sql<RestaurantRow>("select * from restaurants where city = $1", [user.city])).map(
-    restaurantFrom,
-  );
-  const byId = new Map(restaurants.map((r) => [r.id, r]));
-  const dishes = (
-    await sql<DishRow>(
-      `select d.* from dishes d join restaurants r on r.id = d.restaurant_id where r.city = $1`,
-      [user.city],
-    )
-  ).map(dishFrom);
-
-  const query = filters.query?.trim().toLowerCase() ?? "";
-  const cuisine = filters.cuisine?.trim().toLowerCase() ?? "";
-  const limit = Math.min(Math.max(filters.limit ?? 8, 1), 25);
-  const hits = [];
-
-  for (const dish of dishes) {
-    const restaurant = byId.get(dish.restaurant_id);
-    if (!restaurant) continue;
-    if (filters.restaurant_id && restaurant.id !== filters.restaurant_id) continue;
-    if (!restaurantAccepting(restaurant).ok) continue;
-    if (cuisine && restaurant.cuisine.toLowerCase() !== cuisine) continue;
-    if (!dietAllows(user.diet, dish)) continue;
-    if (allergenHits(dish, user.allergens).length) continue;
-    if (filters.max_price && dish.price > filters.max_price) continue;
-    if (filters.min_spice != null && dish.spice_level < filters.min_spice) continue;
-    if (filters.max_spice != null && dish.spice_level > filters.max_spice) continue;
-    if (query && !dish.name.toLowerCase().includes(query) && !restaurant.name.toLowerCase().includes(query)) {
-      continue;
-    }
-    const km = distanceFor(user, restaurant);
-    const eta = deliveryEta(dish.prep_minutes, km);
-    if (filters.max_eta_minutes && eta > filters.max_eta_minutes) continue;
-    hits.push({
-      dish_id: dish.id,
-      name: dish.name,
-      price: dish.price,
-      spice_level: dish.spice_level,
-      veg_type: dish.veg_type,
-      jain_friendly: dish.jain_friendly,
-      allergens: dish.allergens,
-      rating: dish.rating,
-      prep_minutes: dish.prep_minutes,
-      eta_minutes: eta,
-      restaurant_id: restaurant.id,
-      restaurant_name: restaurant.name,
-      cuisine: restaurant.cuisine,
-      restaurant_rating: restaurant.rating,
-    });
-  }
-
-  hits.sort((a, b) => b.rating - a.rating || a.price - b.price);
-  return { count: hits.length, dishes: hits.slice(0, limit) };
+function blockReasons(diet: Diet, avoid: string[], dish: DishRow) {
+  const reasons: string[] = [];
+  if (!dietAllows(diet, dish)) reasons.push(`does not fit ${diet === "eggetarian" ? "an" : "a"} ${DIET_LABEL[diet]} diet`);
+  const hits = allergenHits(dish, avoid);
+  if (hits.length) reasons.push(`contains ${hits.map(allergenLabel).join(" and ")}`);
+  return reasons;
 }
 
 export async function getMenu(userId: string, restaurantId: string) {
@@ -284,9 +261,9 @@ export async function getMenu(userId: string, restaurantId: string) {
         eta_minutes: deliveryEta(d.prep_minutes, km),
         allowed_for_profile: dietOk && hits.length === 0,
         blocked_reason: !dietOk
-          ? `Does not match your ${user.diet} diet`
+          ? `Does not fit your ${DIET_LABEL[user.diet]} diet`
           : hits.length
-            ? `Contains ${hits.join(", ")}`
+            ? `Contains ${hits.map(allergenLabel).join(", ")}`
             : null,
       };
     }),
@@ -360,7 +337,7 @@ export async function viewCart(userId: string) {
     subtotal,
     budget: user.budget,
     over_budget: subtotal > user.budget,
-    over_high_value: subtotal > 2000,
+    over_high_value: subtotal > HIGH_VALUE,
     eta_minutes: eta,
     address_line: user.addressLine,
   };
@@ -374,6 +351,8 @@ function cartHash(items: { dish_id: string; quantity: number }[], restaurantId: 
   return createHash("sha256").update(body).digest("hex");
 }
 
+const MAX_QUANTITY = 20;
+
 export async function addToCart(userId: string, dishId: string, quantity = 1) {
   const user = await requireUser(userId);
   const dish = await getDish(dishId);
@@ -384,11 +363,11 @@ export async function addToCart(userId: string, dishId: string, quantity = 1) {
     throw new CommerceError("CITY_MISMATCH", `${restaurant.name} delivers in ${restaurant.city}, not ${user.city}`);
   }
   if (!dietAllows(user.diet, dish)) {
-    throw new CommerceError("DIET_BLOCKED", `${dish.name} does not match your ${user.diet} diet`);
+    throw new CommerceError("DIET_BLOCKED", `${dish.name} does not fit your ${DIET_LABEL[user.diet]} diet`);
   }
   const hits = allergenHits(dish, user.allergens);
   if (hits.length) {
-    throw new CommerceError("ALLERGEN_BLOCKED", `${dish.name} contains ${hits.join(", ")}, which is on your allergen list`);
+    throw new CommerceError("ALLERGEN_BLOCKED", `${dish.name} contains ${hits.map(allergenLabel).join(", ")}, which is on your allergen list`);
   }
 
   const qty = Math.round(quantity);
@@ -407,7 +386,10 @@ export async function addToCart(userId: string, dishId: string, quantity = 1) {
     return { ...(await viewCart(userId)), removed: dishId };
   }
 
-  if (qty > 20) throw new CommerceError("BAD_QUANTITY", "Quantity must be between 1 and 20");
+  const already = current.items.find((item) => item.dish_id === dishId)?.quantity ?? 0;
+  if (already + qty > MAX_QUANTITY) {
+    throw new CommerceError("BAD_QUANTITY", `Twiggy takes at most ${MAX_QUANTITY} of one dish per order`);
+  }
 
   let replaced = false;
   if (current.restaurant && current.restaurant.id !== restaurant.id) {
@@ -420,13 +402,6 @@ export async function addToCart(userId: string, dishId: string, quantity = 1) {
      on conflict (user_id, dish_id) do update set quantity = cart_items.quantity + excluded.quantity`,
     [userId, dishId, qty],
   );
-  const updated = await sql<{ quantity: number }>(
-    "select quantity from cart_items where user_id = $1 and dish_id = $2",
-    [userId, dishId],
-  );
-  if (Number(updated[0]?.quantity ?? 0) > 20) {
-    await sql("update cart_items set quantity = 20 where user_id = $1 and dish_id = $2", [userId, dishId]);
-  }
   await sql("update carts set restaurant_id = $2, updated_at = $3 where user_id = $1", [
     userId,
     restaurant.id,
@@ -439,6 +414,9 @@ export async function addToCart(userId: string, dishId: string, quantity = 1) {
 export async function setCartQuantity(userId: string, dishId: string, quantity: number) {
   await requireUser(userId);
   if (quantity <= 0) return addToCart(userId, dishId, 0);
+  if (quantity > MAX_QUANTITY) {
+    throw new CommerceError("BAD_QUANTITY", `Twiggy takes at most ${MAX_QUANTITY} of one dish per order`);
+  }
   const existing = await sql<{ quantity: number }>(
     "select quantity from cart_items where user_id = $1 and dish_id = $2",
     [userId, dishId],
@@ -464,6 +442,21 @@ export async function clearCart(userId: string) {
   return viewCart(userId);
 }
 
+const HIGH_VALUE = 2000;
+
+/** The profile can change after a dish is added, so the cart is checked again at preview and at placement. */
+async function assertCartFits(user: UserProfile, items: { dish_id: string; name: string }[], restaurant: RestaurantRow) {
+  if (restaurant.city !== user.city) {
+    throw new CommerceError("CITY_MISMATCH", `${restaurant.name} delivers in ${restaurant.city}, not ${user.city}`);
+  }
+  for (const item of items) {
+    const dish = await getDish(item.dish_id);
+    if (!dietAllows(user.diet, dish) || allergenHits(dish, user.allergens).length) {
+      throw new CommerceError("CART_UNSAFE", `${item.name} no longer matches your diet or allergen profile`);
+    }
+  }
+}
+
 export async function previewOrder(userId: string, acknowledgeHighValue = false) {
   const user = await requireUser(userId);
   const cart = await viewCart(userId);
@@ -474,15 +467,22 @@ export async function previewOrder(userId: string, acknowledgeHighValue = false)
   const accepting = restaurantAccepting(restaurant);
   if (!accepting.ok) throw new CommerceError("RESTAURANT_CLOSED", accepting.reason ?? "Restaurant is closed");
 
-  for (const item of cart.items) {
-    const dish = await getDish(item.dish_id);
-    if (!dietAllows(user.diet, dish) || allergenHits(dish, user.allergens).length) {
-      throw new CommerceError("CART_UNSAFE", `${item.name} no longer matches your diet or allergen profile`);
-    }
-  }
+  await assertCartFits(user, cart.items, restaurant);
 
-  const highValue = cart.subtotal > 2000 || cart.subtotal > user.budget;
-  const placeable = !highValue || acknowledgeHighValue;
+  const highValue = cart.subtotal > HIGH_VALUE || cart.subtotal > user.budget;
+  const hash = cartHash(cart.items, cart.restaurant.id);
+  // An acknowledgement only counts for a cart that was already previewed without one,
+  // so a client cannot skip the first ask by sending the flag straight away.
+  const acknowledged =
+    highValue && acknowledgeHighValue
+      ? (
+          await sql(
+            "select id from confirmations where user_id = $1 and cart_hash = $2 and used_at is null and expires_at > $3 limit 1",
+            [userId, hash, now().toISOString()],
+          )
+        ).length > 0
+      : false;
+  const placeable = !highValue || acknowledged;
   const id = `cfm_${randomBytes(9).toString("hex")}`;
   const expires = new Date(now().getTime() + 15 * 60 * 1000);
   const snapshot = {
@@ -501,10 +501,10 @@ export async function previewOrder(userId: string, acknowledgeHighValue = false)
     [
       id,
       userId,
-      cartHash(cart.items, cart.restaurant.id),
+      hash,
       cart.subtotal,
       highValue,
-      highValue ? acknowledgeHighValue : true,
+      placeable,
       JSON.stringify(snapshot),
       expires.toISOString(),
     ],
@@ -514,11 +514,11 @@ export async function previewOrder(userId: string, acknowledgeHighValue = false)
     confirmation_id: id,
     expires_at: expires.toISOString(),
     placeable,
-    needs_high_value_ack: highValue && !acknowledgeHighValue,
+    needs_high_value_ack: !placeable,
     high_value_reason: highValue
-      ? cart.subtotal > 2000
-        ? `This order is ₹${cart.subtotal}, above ₹2,000. Confirm again to place it.`
-        : `This order is ₹${cart.subtotal}, above your ₹${user.budget} budget. Confirm again to place it.`
+      ? cart.subtotal > HIGH_VALUE
+        ? `This order is ${rupees(cart.subtotal)}, above ₹2,000. Confirm again to place it.`
+        : `This order is ${rupees(cart.subtotal)}, above your ${rupees(user.budget)} budget. Confirm again to place it.`
       : null,
     restaurant: cart.restaurant,
     items: cart.items,
@@ -554,9 +554,10 @@ export async function placeOrder(userId: string, confirmationId: string) {
     total: number;
     high_value_required: boolean;
     high_value_acked: boolean;
+    address_line: string;
     expires_at: string;
     used_at: string | null;
-  }>("select * from confirmations where id = $1", [confirmationId]);
+  }>("select *, snapshot->>'address_line' as address_line from confirmations where id = $1", [confirmationId]);
   const confirmation = rows[0];
   if (!confirmation || confirmation.user_id !== userId) {
     throw new CommerceError("CONFIRMATION_INVALID", "That confirmation id is not valid for this user");
@@ -582,49 +583,68 @@ export async function placeOrder(userId: string, confirmationId: string) {
   if (hash !== confirmation.cart_hash || cart.subtotal !== Number(confirmation.total)) {
     throw new CommerceError("CART_CHANGED", "The cart changed after preview. Preview the order again.");
   }
+  if (user.addressLine !== confirmation.address_line) {
+    throw new CommerceError("CART_CHANGED", "The delivery address changed after preview. Preview the order again.");
+  }
   const restaurant = await getRestaurant(cart.restaurant.id);
   const accepting = restaurantAccepting(restaurant);
   if (!accepting.ok) throw new CommerceError("RESTAURANT_CLOSED", accepting.reason ?? "Restaurant is closed");
+  await assertCartFits(user, cart.items, restaurant);
 
   const orderId = `TW${randomBytes(4).toString("hex").toUpperCase()}`;
   const placedAt = now();
-  await sql(
-    `insert into orders
-      (id, user_id, restaurant_id, status, total, eta_minutes, address_line, confirmation_id, placed_at)
-     values ($1,$2,$3,'PLACED',$4,$5,$6,$7,$8)`,
-    [
-      orderId,
-      userId,
-      restaurant.id,
-      cart.subtotal,
-      cart.eta_minutes ?? 30,
-      user.addressLine,
+  await transaction(async (run) => {
+    // The conditional update is the claim: two requests with one id cannot both get a row back.
+    const claimed = await run("update confirmations set used_at = $2 where id = $1 and used_at is null returning id", [
       confirmationId,
       placedAt.toISOString(),
-    ],
-  );
-  for (const item of cart.items) {
-    await sql(
-      `insert into order_items (order_id, dish_id, name, quantity, price, veg_type, allergens)
-       values ($1,$2,$3,$4,$5,$6,$7::jsonb)`,
-      [orderId, item.dish_id, item.name, item.quantity, item.price, item.veg_type, JSON.stringify(item.allergens)],
+    ]);
+    if (!claimed.length) throw new CommerceError("CONFIRMATION_USED", "That confirmation id was already used");
+    await run(
+      `insert into orders
+        (id, user_id, restaurant_id, status, total, eta_minutes, address_line, confirmation_id, placed_at)
+       values ($1,$2,$3,'PLACED',$4,$5,$6,$7,$8)`,
+      [
+        orderId,
+        userId,
+        restaurant.id,
+        cart.subtotal,
+        cart.eta_minutes ?? 30,
+        user.addressLine,
+        confirmationId,
+        placedAt.toISOString(),
+      ],
     );
-  }
-  await sql("update confirmations set used_at = $2 where id = $1", [confirmationId, placedAt.toISOString()]);
-  await clearCart(userId);
-  await rememberOrder(userId, orderId, restaurant.name, cart.items.map((i) => i.name));
+    for (const item of cart.items) {
+      await run(
+        `insert into order_items (order_id, dish_id, name, quantity, price, veg_type, allergens)
+         values ($1,$2,$3,$4,$5,$6,$7::jsonb)`,
+        [orderId, item.dish_id, item.name, item.quantity, item.price, item.veg_type, JSON.stringify(item.allergens)],
+      );
+    }
+    await run("delete from cart_items where user_id = $1", [userId]);
+    await run("update carts set restaurant_id = null, updated_at = $2 where user_id = $1", [
+      userId,
+      placedAt.toISOString(),
+    ]);
+  });
+  await rememberOrder(userId, orderId, {
+    usual_restaurant: restaurant.name,
+    usual_dishes: cart.items.map((item) => item.name),
+    usual_items: cart.items.map((item) => ({ dish_id: item.dish_id, name: item.name, quantity: item.quantity })),
+  });
   return trackOrder(userId, orderId);
 }
 
-async function rememberOrder(userId: string, orderId: string, restaurant: string, dishes: string[]) {
+async function rememberOrder(userId: string, orderId: string, memory: Record<string, unknown>) {
   await sql(
     `insert into chat_state (user_id, last_order_id, memory, updated_at)
      values ($1,$2,$3::jsonb,$4)
-     on conflict (user_id) do update set last_order_id = excluded.last_order_id, memory = excluded.memory, updated_at = excluded.updated_at`,
+     on conflict (user_id) do update set last_order_id = excluded.last_order_id, memory = chat_state.memory || excluded.memory, updated_at = excluded.updated_at`,
     [
       userId,
       orderId,
-      JSON.stringify({ usual_restaurant: restaurant, usual_dishes: dishes }),
+      JSON.stringify(memory),
       now().toISOString(),
     ],
   );
@@ -714,16 +734,4 @@ export async function listOrders(userId: string) {
   const orders = [];
   for (const row of rows) orders.push(await trackOrder(userId, row.id));
   return orders;
-}
-
-export async function usualOrder(userId: string) {
-  const rows = await sql<{ memory: { usual_restaurant?: string; usual_dishes?: string[] } | string }>(
-    "select memory from chat_state where user_id = $1",
-    [userId],
-  );
-  const memory = rows[0]?.memory;
-  if (!memory) return null;
-  const parsed = typeof memory === "string" ? (JSON.parse(memory) as { usual_restaurant?: string; usual_dishes?: string[] }) : memory;
-  if (!parsed.usual_dishes?.length) return null;
-  return parsed;
 }

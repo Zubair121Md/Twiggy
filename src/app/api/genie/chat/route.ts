@@ -1,92 +1,98 @@
-import { issueSession, userFromRequest } from "@/lib/auth";
+import { getUserById, issueSession, userFromRequest } from "@/lib/auth";
 import { rejectCrossSite } from "@/lib/http";
 import { llmConfig } from "@/lib/llm";
 import { runLlmAgent } from "@/lib/agent/llm-agent";
-import { runPlanner } from "@/lib/agent/planner";
+import { runPlanner, type AgentInput, type AgentTurn } from "@/lib/agent/planner";
 import { saveMessage } from "@/lib/agent/state";
+
+export const maxDuration = 60;
 
 export async function POST(request: Request) {
   const blocked = rejectCrossSite(request);
   if (blocked) return blocked;
   const user = await userFromRequest(request);
   if (!user) return Response.json({ error: "Sign in required" }, { status: 401 });
-  const body = (await request.json()) as { message?: string };
-  const text = body.message?.trim() ?? "";
+  const body = (await request.json().catch(() => ({}))) as { message?: unknown };
+  const text = typeof body.message === "string" ? body.message.trim().slice(0, 500) : "";
   if (!text) return Response.json({ error: "Message required" }, { status: 400 });
 
-  const origin = new URL(request.url).origin;
-  const token = await issueSession(user.id, "mcp", 1);
   const started = Date.now();
   await saveMessage(user.id, "user", text);
+  const input: AgentInput = { origin: new URL(request.url).origin, token: await issueSession(user.id, "mcp", 1), user, text };
 
-  const wantsStream = (request.headers.get("accept") ?? "").includes("text/event-stream");
-  const useLlm = Boolean(llmConfig()) && process.env.GENIE_PLANNER !== "1";
-
-  const run = async () => {
-    if (useLlm) {
-      try {
-        return { mode: "llm" as const, turn: await runLlmAgent({ origin, token, user, text }) };
-      } catch {
-        return { mode: "planner" as const, turn: await runPlanner({ origin, token, user, text }) };
-      }
-    }
-    return { mode: "planner" as const, turn: await runPlanner({ origin, token, user, text }) };
-  };
-
-  if (!wantsStream) {
-    const { mode, turn } = await run();
-    await saveMessage(user.id, "assistant", turn.reply, turn.trace);
-    return Response.json({
+  const finish = async ({ turn, mode, cost }: Awaited<ReturnType<typeof run>>) => {
+    const steps = turn.trace.map(({ tool, summary, isError, ms }) => ({ tool, summary, isError, ms }));
+    await saveMessage(user.id, "assistant", turn.reply, {
+      steps,
+      lead: turn.lead,
+      preview: turn.preview,
+      orderId: turn.orderId,
+      choices: turn.choices ?? [],
+      waiting: turn.awaitingConfirmation,
+    });
+    return {
       reply: turn.reply,
-      trace: turn.trace,
+      lead: turn.lead,
       cart: turn.cart,
+      preview: turn.preview,
+      choices: turn.choices ?? [],
       orderId: turn.orderId,
       askedQuestion: turn.askedQuestion,
       awaitingConfirmation: turn.awaitingConfirmation,
+      user: await getUserById(user.id),
       mode,
+      cost,
       latency_ms: Date.now() - started,
-      cost: "cost" in turn ? turn.cost : 0,
-    });
+    };
+  };
+
+  if (!(request.headers.get("accept") ?? "").includes("text/event-stream")) {
+    const outcome = await run(input);
+    return Response.json({ ...(await finish(outcome)), trace: outcome.turn.trace });
   }
 
+  const encoder = new TextEncoder();
   const stream = new ReadableStream({
     async start(controller) {
-      const encoder = new TextEncoder();
       const send = (event: string, data: unknown) => {
-        controller.enqueue(encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`));
+        try {
+          controller.enqueue(encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`));
+        } catch {
+          // The diner closed the page. The turn still finishes and is saved.
+        }
       };
       try {
-        send("status", { mode: useLlm ? "llm" : "planner" });
-        const { mode, turn } = await run();
-        for (const item of turn.trace) send("tool", item);
-        const words = turn.reply.split(/(\s+)/);
-        let built = "";
-        for (const word of words) {
-          built += word;
-          send("token", { text: word });
-        }
-        await saveMessage(user.id, "assistant", turn.reply, turn.trace);
-        send("done", {
-          reply: built,
-          cart: turn.cart,
-          orderId: turn.orderId,
-          askedQuestion: turn.askedQuestion,
-          awaitingConfirmation: turn.awaitingConfirmation,
-          mode,
-          latency_ms: Date.now() - started,
+        const outcome = await run({
+          ...input,
+          onStep: ({ tool, summary, isError, ms }) => send("tool", { tool, summary, isError, ms }),
         });
+        for (const piece of outcome.turn.lead.split(/(?<=\s)/)) send("token", { text: piece });
+        send("done", await finish(outcome));
       } catch (error) {
-        send("error", { error: error instanceof Error ? error.message : "Genie failed" });
-      } finally {
+        console.error("Genie turn failed", error);
+        send("error", { error: "Genie hit a problem. Check your orders before you try again." });
+      }
+      try {
         controller.close();
+      } catch {
+        // Already closed by the client.
       }
     },
   });
-
   return new Response(stream, {
-    headers: {
-      "Content-Type": "text/event-stream",
-      "Cache-Control": "no-cache, no-transform",
-    },
+    headers: { "Content-Type": "text/event-stream", "Cache-Control": "no-cache, no-transform" },
   });
+}
+
+async function run(input: AgentInput): Promise<{ mode: "llm" | "planner"; turn: AgentTurn; cost: number }> {
+  const config = process.env.GENIE_PLANNER === "1" ? null : llmConfig();
+  if (config) {
+    try {
+      const turn = await runLlmAgent(input, config);
+      return { mode: "llm", turn, cost: turn.cost };
+    } catch (error) {
+      console.error("Model turn failed, using the planner", error);
+    }
+  }
+  return { mode: "planner", turn: await runPlanner(input), cost: 0 };
 }

@@ -7,7 +7,7 @@ import { now } from "./clock";
 import {
   type Diet,
   type UserProfile,
-  normalizeAllergen,
+  normalizeAllergens,
   normalizeDiet,
 } from "./types";
 
@@ -56,10 +56,10 @@ async function verifyPassword(password: string, stored: string) {
 }
 
 function parseAllergens(value: string[] | string) {
-  if (Array.isArray(value)) return value.map(normalizeAllergen);
+  if (Array.isArray(value)) return normalizeAllergens(value);
   try {
     const parsed = JSON.parse(value) as unknown;
-    return Array.isArray(parsed) ? parsed.map((v) => normalizeAllergen(String(v))) : [];
+    return Array.isArray(parsed) ? normalizeAllergens(parsed.map(String)) : [];
   } catch {
     return [];
   }
@@ -98,7 +98,7 @@ export async function createUser(input: {
   if (input.password.length < 6) throw new Error("Password must be at least 6 characters");
   const center = CITY_CENTERS[input.city];
   const id = newId("usr");
-  const allergens = [...new Set(input.allergens.map(normalizeAllergen).filter(Boolean))];
+  const allergens = normalizeAllergens(input.allergens);
   await sql(
     `insert into users
       (id, email, password_hash, name, diet, allergens, city, budget, address_line, lat, lng)
@@ -156,9 +156,7 @@ export async function updateProfile(
   const city = patch.city ?? current.city;
   if (!isCity(city)) throw new Error("City must be one of the six Twiggy cities");
   const center = CITY_CENTERS[city];
-  const allergens = patch.allergens
-    ? [...new Set(patch.allergens.map(normalizeAllergen).filter(Boolean))]
-    : current.allergens;
+  const allergens = patch.allergens ? normalizeAllergens(patch.allergens) : current.allergens;
   const moved = city !== current.city;
   await sql(
     `update users set name=$2, diet=$3, allergens=$4::jsonb, city=$5, budget=$6,

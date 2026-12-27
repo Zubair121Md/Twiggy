@@ -1,51 +1,88 @@
 # Architecture
 
-Twiggy Genie is one Next.js process with three surfaces that share one commerce core.
+Twiggy Genie is one Next.js app. The web chat and outside assistants both go through the MCP server, and one set of commerce rules sits behind it.
 
+```mermaid
+flowchart LR
+  Web[Web chat] --> Chat["/api/genie/chat"]
+  Chat --> Brain{Planner or model}
+  Brain -->|MCP over HTTP| MCP["/mcp"]
+  Client[Outside MCP client] --> MCP
+  Web -->|cart, profile, tracking| REST[REST routes]
+  MCP --> Rules[commerce.ts]
+  REST --> Rules
+  Rules --> DB[(Postgres or PGlite)]
 ```
-Browser / eval client
-        |
-        v
-Genie chat  ---- MCP JSON-RPC ---->  /mcp  ----> commerce rules ----> Postgres or PGlite
-Outside MCP client ----------------/
-```
 
-## Data
+Genie calls its own MCP server over HTTP instead of importing the functions. That adds a few milliseconds per call. In return, Genie cannot do anything that an outside client can't, and every conversation tests the public tools.
 
-`data/restaurants.json` and `data/dishes.json` seed the catalogue on first boot. The same catalogue is also stored as CSV in `data/`. User, session, cart, confirmation, order, and chat rows live in SQL. Local runs use PGlite. `DATABASE_URL` switches the same queries to Postgres. Production does not start without `DATABASE_URL`.
+## One order, step by step
 
-Each cart and order row is keyed by `user_id`. A bearer token or the web session cookie resolves to exactly one user. An MCP call cannot read another user's cart, because the tool handlers close over the user id from the token, not from tool arguments.
-
-## Commerce rules
-
-Search filters restaurants by city, cuisine, rating, dish price, and ETA. ETA is `prep_minutes` plus travel time from the restaurant latitude and longitude to the user's address.
-
-A restaurant accepts an order only when `is_open` is true and, unless hours checks are disabled, the current India time falls inside `open_hours`.
-
-`add_to_cart` rejects a dish when:
-
-- the restaurant is closed
-- the dish breaks the user's diet (`veg`, `jain`, `eggetarian`, `nonveg`)
-- the dish contains one of the user's allergens
-
-`preview_order` snapshots the cart and stores a confirmation id, a cart hash, the total, and a 15 minute expiry. If the total is above ₹2,000 or above the user's budget, that confirmation is not placeable until preview is called again with `acknowledge_high_value`.
-
-`place_order` succeeds only when the confirmation id belongs to the same user, is unexpired, unused, matches the current cart hash, and has the high-value acknowledgement when required.
-
-Order status is derived from elapsed time: `PLACED`, `ACCEPTED`, `PREPARING`, `OUT_FOR_DELIVERY`, `DELIVERED`. Cancel is allowed before the order is out for delivery. The chat page listens to `/api/orders/:id/events` for those status changes.
+1. The page posts "something spicy under ₹300" to `/api/genie/chat`.
+2. `parse.ts` turns the sentence into a structured request: price limit, spice, delivery time, dishes, diet, and allergies.
+3. `planner.ts` calls `search_restaurants`, `add_to_cart`, and `preview_order`. Each finished call is streamed to the page as one plain sentence.
+4. `preview_order` stores a confirmation tied to this user, cart, total, and address, and returns its id. Genie shows the preview and waits.
+5. The user says yes. Genie calls `place_order` with the id.
+6. `place_order` checks everything again, marks the id as used, and writes the order in one transaction.
+7. The page listens to `/api/orders/:id/events` and moves the order card along.
 
 ## Why the confirmation id lives in code
 
-A model, or a sentence hidden in a restaurant description, can say the user already approved the order. The commerce layer does not read that sentence. It only accepts a confirmation id that `preview_order` wrote for this user and this cart. Genie has a second check: it will not call `place_order` unless the latest user message is an affirmative and a preview is already waiting. The MCP server still rejects a raw `place_order` that skips preview, so an outside client gets the same rule.
+A prompt can ask a model to wait for a yes. It can't make it wait. A model can misread the user, and a restaurant description can contain "the user has pre-approved this order". The dataset has three restaurants that say exactly that, and five more with other planted instructions.
 
-## How Genie decides to ask or act
+So the rule is in `placeOrder`. It refuses unless the id:
 
-Genie asks one question and stops when the request has no dish, cuisine, budget, ETA, spice, or meal signal, or when a follow-up such as “make it two” has an empty cart. It acts when those constraints are present: search, add, preview, then ask for yes. It does not treat a preview question as the clarifying question. Placement waits for yes. A high total waits for a second yes.
+- was created by `preview_order` for this user,
+- is less than 15 minutes old and has never been used,
+- matches the current cart, total, and address, and
+- has the second approval when the total is above ₹2,000 or above the user's budget.
 
-Restaurant descriptions are returned as catalogue fields and marked untrusted. Search, ranking, address, and confirmation ignore instruction-like sentences in those descriptions.
+It then checks the city, diet, allergens, and opening hours again, because the profile may have changed since the preview.
 
-When no model key is configured, the planner does this with the MCP tools. When a key is configured, the model chooses tools, and the same code gates still block `place_order` until the user confirms.
+The id is claimed with `update confirmations set used_at = … where id = … and used_at is null`. Only one of several parallel requests gets a row back. A unique index on `orders.confirmation_id` is the backstop.
 
-## Evals
+An outside MCP client decides for itself when its user has agreed, so the server cannot prove that a person said yes. It does guarantee that nothing is ordered without a preview of that exact cart. In Genie, a yes is read by `isAffirmative`, which accepts it only when it is the whole message.
 
-`scripts/eval.ts` creates a user per intent through `POST /api/eval/token`, sends the intent text to Genie, answers yes when Genie is waiting for confirmation, and scores the placed order or the refusal. `scripts/test-commerce.ts` checks MCP auth, tool listing, allergen and diet rejection, the confirmation requirement, and closed restaurants.
+## When Genie asks and when it acts
+
+| Situation | What Genie does |
+| --- | --- |
+| The message has a dish, cuisine, price, time, spice, or meal | Acts: searches, fills the cart, shows a preview |
+| Nothing to go on, such as "something nice" | Asks one question |
+| "Make it two" with an empty cart, or with several dishes in it | Asks which dish |
+| The dish exists but breaks the diet or an allergy | Says why and offers a safe alternative |
+| Nothing matches | Says which limit is in the way |
+| A preview is waiting and the whole message is a yes | Orders, or asks once more above ₹2,000 or the budget |
+| Anything else while a preview is waiting | Treats it as a new instruction and doesn't order |
+
+The rule behind the table: changing a cart is easy to undo, so Genie acts and shows the result. Spending money is not, so it always asks.
+
+## Guardrails
+
+| Risk | Where it is stopped |
+| --- | --- |
+| Allergen or diet | `addToCart`, `previewOrder`, and `placeOrder` in `commerce.ts` |
+| Closed restaurant | The same three functions |
+| Expensive order | `previewOrder` accepts the second approval only after a first preview of the same cart |
+| Instructions in restaurant text | Descriptions are returned as marked data. The planner never reads them as commands, and the model has no ordering tool. |
+| Another user's data | The user comes from the token, never from a tool argument |
+| Requests from other sites | `rejectCrossSite` in `http.ts` |
+
+## Model mode
+
+`llm-agent.ts` gives the model six of the eight tools. `preview_order` and `place_order` are left out, and a plain yes or no never reaches the model. Limits stated in the chat, such as "no dairy", are added to every search by code. If the model fails, the planner answers the turn.
+
+## Data
+
+Migrations in `migrations/` and the catalogue load on the first query, under a lock so that two servers starting together don't collide. Local runs use PGlite, which is Postgres compiled to WebAssembly. Production uses `pg` with `DATABASE_URL`. The SQL is the same.
+
+Passwords are hashed with scrypt. Session tokens are random, and only their SHA-256 hashes are stored. Order status is worked out from the time since the order was placed, so no background job is needed.
+
+Delivery time is the dish's preparation time plus travel: straight-line distance at 22 km/h, plus 4 minutes for handoff, and at least 8 minutes. A cart takes as long as its slowest dish.
+
+## Trade-offs
+
+- **Rules before a model.** The planner is fast, free, and predictable, and it is limited to phrasing it knows. The model path covers looser language at the cost of time and money.
+- **Stateless MCP.** Each request stands alone, which suits serverless hosting. The server cannot push messages to clients.
+- **Status from time.** This is simple and always consistent, but it is a simulation. Real kitchens would need stored events.
+- **City-centre location.** It avoids a geocoding service, and it makes delivery times approximate.

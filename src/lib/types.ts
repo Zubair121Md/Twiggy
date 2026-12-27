@@ -61,11 +61,53 @@ export function normalizeDiet(value: string): Diet | null {
   return null;
 }
 
-export function normalizeAllergen(value: string) {
-  const v = value.trim().toLowerCase().replace(/[\s-]+/g, "_");
-  if (v === "peanuts") return "peanut";
-  if (v === "nuts" || v === "tree_nuts" || v === "treenut") return "tree_nut";
-  if (v === "milk") return "dairy";
-  if (v === "soya") return "soy";
-  return v;
+export const DIET_LABEL: Record<Diet, string> = {
+  veg: "vegetarian",
+  jain: "Jain",
+  eggetarian: "eggetarian",
+  nonveg: "non-vegetarian",
+};
+
+export function allergenLabel(value: string) {
+  return value.replaceAll("_", " ");
+}
+
+const ALLERGEN_ALIASES: Record<string, string[]> = {
+  peanuts: ["peanut"],
+  groundnut: ["peanut"],
+  groundnuts: ["peanut"],
+  // "Nuts" on its own is unclear, so it blocks both kinds.
+  nut: ["peanut", "tree_nut"],
+  nuts: ["peanut", "tree_nut"],
+  tree_nuts: ["tree_nut"],
+  treenut: ["tree_nut"],
+  treenuts: ["tree_nut"],
+  cashew: ["tree_nut"],
+  cashews: ["tree_nut"],
+  almond: ["tree_nut"],
+  almonds: ["tree_nut"],
+  walnut: ["tree_nut"],
+  walnuts: ["tree_nut"],
+  pistachio: ["tree_nut"],
+  milk: ["dairy"],
+  lactose: ["dairy"],
+  cheese: ["dairy"],
+  ghee: ["dairy"],
+  wheat: ["gluten"],
+  soya: ["soy"],
+  eggs: ["egg"],
+  prawn: ["shellfish"],
+  prawns: ["shellfish"],
+  shrimp: ["shellfish"],
+  shrimps: ["shellfish"],
+  crab: ["shellfish"],
+  crabs: ["shellfish"],
+};
+
+export function normalizeAllergens(values: string[]) {
+  const found = values.flatMap((value) => {
+    const key = value.trim().toLowerCase().replace(/[\s-]+/g, "_");
+    return ALLERGEN_ALIASES[key] ?? (key ? [key] : []);
+  });
+  return [...new Set(found)];
 }

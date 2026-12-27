@@ -1,12 +1,39 @@
 import { sql } from "../db";
 import { now } from "../clock";
+import type { Diet } from "../types";
+import type { Parsed } from "./parse";
 
 export type Pending = "none" | "confirm" | "high_value" | "clarify";
+
+/** What the last search was for, so "under 200 then" can refine it. */
+export type LastRequest = {
+  query?: string;
+  cuisine?: string;
+  maxPrice?: number;
+  pricePerItem?: boolean;
+  maxEta?: number;
+  minSpice?: number;
+  maxSpice?: number;
+  light?: boolean;
+  quantity?: number;
+};
+
+export type Choice = { dish_id: string; name: string; quantity: number };
+
+/** What Genie's own question was about, so a short answer can be understood. */
+export type Awaiting =
+  | { kind: "offer"; pick: Choice }
+  | { kind: "options"; options: Choice[] }
+  | { kind: "which"; request: Parsed; message: string };
 
 export type ChatMemory = {
   usual_restaurant?: string;
   usual_dishes?: string[];
-  last_query?: string;
+  usual_items?: Choice[];
+  /** Limits stated in chat for the order being built. They only ever tighten the profile. */
+  scope?: { diet?: Diet; avoid?: string[]; unwanted?: string[] };
+  last?: LastRequest;
+  awaiting?: Awaiting;
 };
 
 export type ChatState = {

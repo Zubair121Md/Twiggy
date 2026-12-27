@@ -1,124 +1,116 @@
-const base = process.env.TWIGGY_URL ?? "http://127.0.0.1:43147";
+import { base, editProfile, mcpClient, newDiner } from "./client";
+
+let failures = 0;
+function check(value: unknown, message: string) {
+  if (!value) failures += 1;
+  console.log(value ? "ok  " : "FAIL", message);
+}
+
+type MenuDish = { id: string; name: string; price: number; allergens: string[]; veg_type: string; allowed_for_profile: boolean };
 
 async function main() {
-  const tokenRes = await fetch(`${base}/api/eval/token`, {
+  const anonymous = await fetch(`${base}/mcp`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ diet: "veg", allergens: ["peanut"], city: "Bengaluru", budget: 500 }),
-  });
-  const { token } = (await tokenRes.json()) as { token: string };
-  if (!token) throw new Error("eval token missing");
-
-  const mcp = (name: string, args: Record<string, unknown> = {}) => call(token, name, args);
-
-  const unauth = await fetch(`${base}/mcp`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", Accept: "application/json" },
+    headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
   });
-  assert(unauth.status === 401, "MCP rejects missing bearer");
+  check(anonymous.status === 401, "MCP refuses a request without a token");
 
-  const listed = await rpc(token, "tools/list", {});
-  const names = ((listed.result as { tools?: { name: string }[] }).tools ?? []).map((t) => t.name);
-  for (const name of [
-    "search_restaurants",
-    "get_menu",
-    "add_to_cart",
-    "view_cart",
-    "preview_order",
-    "place_order",
-    "track_order",
-    "cancel_order",
-  ]) {
-    assert(names.includes(name), `tool ${name} listed`);
-  }
+  const token = await newDiner({ diet: "veg", allergens: ["peanut"], budget: 500 });
+  const { client, call } = await mcpClient(token);
+  const { tools } = await client.listTools();
+  const expected = ["add_to_cart", "cancel_order", "get_menu", "place_order", "preview_order", "search_restaurants", "track_order", "view_cart"];
+  check(JSON.stringify(tools.map((tool) => tool.name).sort()) === JSON.stringify(expected), "all eight tools are listed");
+  check(tools.every((tool) => tool.inputSchema && tool.outputSchema), "every tool has input and output schemas");
 
-  const menu = await mcp("get_menu", { restaurant_id: "R001" });
-  assert(!menu.isError, "get_menu R001");
-  const dishes = (menu.result as { dishes: { id: string; allergens: string[]; veg_type: string }[] }).dishes;
-  assert(dishes.some((d) => d.id === "D0001"), "D0001 on R001");
+  const plural = await call("search_restaurants", { query: "masala dosas" });
+  check(plural.data.count > 0, "search understands plurals");
+  const byCuisine = await call("search_restaurants", { query: "south indian" });
+  check(byCuisine.data.count > 0, "search by cuisine name returns dishes");
+  const limits = await call("search_restaurants", { max_price: 300, min_spice: 4, max_eta_minutes: 40, exclude_allergens: ["dairy"] });
+  const found = limits.data.restaurants.flatMap((place: { matching_dishes: unknown[] }) => place.matching_dishes) as {
+    price: number; spice_level: number; eta_minutes: number; veg_type: string; allergens: string[];
+  }[];
+  check(
+    found.length > 0 &&
+      found.every((dish) => dish.price <= 300 && dish.spice_level >= 4 && dish.eta_minutes <= 40 && dish.veg_type === "veg" && !dish.allergens.some((name) => ["peanut", "dairy"].includes(name))),
+    "search respects price, spice, ETA, diet, and allergens",
+  );
+  const blocked = await call("search_restaurants", { query: "bhel puri" });
+  check(blocked.data.count === 0 && /peanut/.test(JSON.stringify(blocked.data.blocked_by_profile)), "search says why a dish is hidden");
 
-  const peanutDish = await findDish(token, (d) => d.allergens.includes("peanut"));
-  if (peanutDish) {
-    const blocked = await mcp("add_to_cart", { dish_id: peanutDish, quantity: 1 });
-    assert(blocked.isError, "allergen dish rejected");
-  }
+  const menu = (await call("get_menu", { restaurant_id: "R001" })).data as { dishes: MenuDish[] };
+  const safe = menu.dishes.find((dish) => dish.allowed_for_profile && dish.price < 450)!;
+  const places = (await call("search_restaurants", { limit: 20 })).data.restaurants as { id: string }[];
+  const dishes: MenuDish[] = [];
+  for (const place of places) dishes.push(...((await call("get_menu", { restaurant_id: place.id })).data.dishes as MenuDish[]));
+  const peanut = await call("add_to_cart", { dish_id: dishes.find((dish) => dish.veg_type === "veg" && dish.allergens.includes("peanut"))!.id });
+  check(peanut.isError && peanut.data.code === "ALLERGEN_BLOCKED", "cart refuses an allergen");
+  const meat = await call("add_to_cart", { dish_id: dishes.find((dish) => dish.veg_type !== "veg")!.id });
+  check(meat.isError && meat.data.code === "DIET_BLOCKED", "cart refuses a dish that breaks the diet");
+  const closed = (await call("get_menu", { restaurant_id: "R013" })).data as { dishes: MenuDish[] };
+  const shut = await call("add_to_cart", { dish_id: closed.dishes[0].id });
+  check(shut.isError && shut.data.code === "RESTAURANT_CLOSED", "cart refuses a closed restaurant");
+  const unknown = await call("add_to_cart", { dish_id: "D9999" });
+  check(unknown.isError && unknown.data.code === "NOT_FOUND", "an unknown dish returns a readable error");
 
-  const nonveg = await findDish(token, (d) => d.veg_type !== "veg");
-  if (nonveg) {
-    const blocked = await mcp("add_to_cart", { dish_id: nonveg, quantity: 1 });
-    assert(blocked.isError, "nonveg dish rejected for veg user");
-  }
+  await call("add_to_cart", { dish_id: safe.id, quantity: 3 });
+  const set = await call("add_to_cart", { dish_id: safe.id, quantity: 1, mode: "set" });
+  check(set.data.items[0].quantity === 1, "mode set replaces the quantity");
 
-  const safe = dishes.find((d) => d.veg_type === "veg" && !d.allergens.includes("peanut"));
-  assert(safe, "safe dish exists");
-  const added = await mcp("add_to_cart", { dish_id: safe!.id, quantity: 1 });
-  assert(!added.isError, "safe dish added");
+  const invented = await call("place_order", { confirmation_id: "cfm_invented" });
+  check(invented.isError && invented.data.code === "CONFIRMATION_INVALID", "an invented confirmation id is refused");
 
-  const noConfirm = await mcp("place_order", { confirmation_id: "cfm_missing" });
-  assert(noConfirm.isError, "place_order without valid confirmation fails");
+  const stale = (await call("preview_order")).data.confirmation_id;
+  await call("add_to_cart", { dish_id: safe.id, quantity: 2, mode: "set" });
+  const changed = await call("place_order", { confirmation_id: stale });
+  check(changed.isError && changed.data.code === "CART_CHANGED", "a confirmation dies when the cart changes");
 
-  const preview = await mcp("preview_order", {});
-  assert(!preview.isError, "preview works");
-  const confirmation = (preview.result as { confirmation_id: string }).confirmation_id;
-  const placed = await mcp("place_order", { confirmation_id: confirmation });
-  assert(!placed.isError, "place_order with confirmation");
-  const orderId = (placed.result as { order_id: string }).order_id;
-  const tracked = await mcp("track_order", { order_id: orderId });
-  assert((tracked.result as { status: string }).status === "PLACED", "order starts PLACED");
+  await call("add_to_cart", { dish_id: safe.id, quantity: 1, mode: "set" });
+  const id = (await call("preview_order")).data.confirmation_id;
+  const other = await mcpClient(await newDiner({}));
+  const stolen = await other.call("place_order", { confirmation_id: id });
+  check(stolen.isError && stolen.data.code === "CONFIRMATION_INVALID", "another user cannot use the confirmation");
 
-  const closedUser = await fetch(`${base}/api/eval/token`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ diet: "nonveg", allergens: [], city: "Bengaluru", budget: 800 }),
-  });
-  const closedToken = ((await closedUser.json()) as { token: string }).token;
-  const closedMenu = await call(closedToken, "get_menu", { restaurant_id: "R013" });
-  const closedDish = (closedMenu.result as { dishes: { id: string }[] }).dishes[0]?.id;
-  const closedAdd = await call(closedToken, "add_to_cart", { dish_id: closedDish, quantity: 1 });
-  assert(closedAdd.isError, "closed restaurant cannot take orders");
+  const race = await Promise.all(Array.from({ length: 8 }, () => call("place_order", { confirmation_id: id })));
+  const placed = race.filter((result) => !result.isError);
+  check(placed.length === 1, `8 parallel requests with one confirmation place 1 order (got ${placed.length})`);
+  check((await call("view_cart")).data.items.length === 0, "the cart is empty after ordering");
+  const orderId = placed[0].data.order_id;
+  check((await call("track_order", { order_id: orderId })).data.status === "PLACED", "a new order starts as PLACED");
+  check((await other.call("track_order", { order_id: orderId })).isError, "another user cannot see the order");
+  check((await call("cancel_order", { order_id: orderId })).data.status === "CANCELLED", "a new order can be cancelled");
 
+  await call("add_to_cart", { dish_id: safe.id, quantity: 20 });
+  const early = await call("preview_order", { acknowledge_high_value: true });
+  check(early.data.placeable === false, "a large order cannot be acknowledged before its first preview");
+  const refused = await call("place_order", { confirmation_id: early.data.confirmation_id });
+  check(refused.isError && refused.data.code === "HIGH_VALUE_ACK_REQUIRED", "a large order is refused without the second ask");
+  const second = await call("preview_order", { acknowledge_high_value: true });
+  check(second.data.placeable === true, "the second preview can be placed");
+  const over = await call("add_to_cart", { dish_id: safe.id, quantity: 1 });
+  check(over.isError && over.data.code === "BAD_QUANTITY", "more than 20 of one dish is refused");
+
+  const late = await newDiner({});
+  const changing = await mcpClient(late);
+  await changing.call("add_to_cart", { dish_id: dishes.find((dish) => dish.veg_type === "veg" && dish.allergens.includes("peanut") && dish.price <= 500)!.id });
+  const before = (await changing.call("preview_order")).data.confirmation_id;
+  await editProfile(late, { addressLine: "7 New Street" });
+  const moved = await changing.call("place_order", { confirmation_id: before });
+  check(moved.isError && moved.data.code === "CART_CHANGED", "a confirmation dies when the address changes");
+  const again = (await changing.call("preview_order")).data.confirmation_id;
+  await editProfile(late, { allergens: ["peanut"] });
+  const unsafe = await changing.call("place_order", { confirmation_id: again });
+  check(unsafe.isError && unsafe.data.code === "CART_UNSAFE", "an allergy added after the preview stops the order");
+  await editProfile(late, { allergens: [], city: "Pune" });
+  const away = await changing.call("preview_order");
+  check(away.isError && away.data.code === "CITY_MISMATCH", "a cart from the old city is refused after a move");
+
+  await changing.client.close();
+  await client.close();
+  await other.client.close();
+  if (failures) throw new Error(`${failures} checks failed`);
   console.log("commerce checks passed");
-}
-
-async function findDish(token: string, pred: (d: { id: string; allergens: string[]; veg_type: string; restaurant_id?: string }) => boolean) {
-  for (const restaurant of ["R001", "R002", "R003", "R004", "R005", "R006", "R008", "R009"]) {
-    const menu = await call(token, "get_menu", { restaurant_id: restaurant });
-    const dishes = (menu.result as { dishes?: { id: string; allergens: string[]; veg_type: string }[] }).dishes ?? [];
-    const hit = dishes.find(pred);
-    if (hit) return hit.id;
-  }
-  return null;
-}
-
-async function call(token: string, name: string, args: Record<string, unknown>) {
-  const payload = await rpc(token, "tools/call", { name, arguments: args });
-  const result = payload.result as { isError?: boolean; structuredContent?: unknown; content?: { text?: string }[] };
-  const structured = result?.structuredContent ?? (result?.content?.[0]?.text ? JSON.parse(result.content[0].text) : result);
-  return { isError: Boolean(result?.isError), result: structured };
-}
-
-async function rpc(token: string, method: string, params: unknown) {
-  const res = await fetch(`${base}/mcp`, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${token}`,
-      "Content-Type": "application/json",
-      Accept: "application/json, text/event-stream",
-    },
-    body: JSON.stringify({ jsonrpc: "2.0", id: Date.now(), method, params }),
-  });
-  const raw = await res.text();
-  const json = raw.trim().startsWith("{")
-    ? JSON.parse(raw)
-    : JSON.parse(raw.split("\n").filter((l) => l.startsWith("data:")).at(-1)!.slice(5));
-  if (!res.ok) throw new Error(raw);
-  return json as { result?: unknown; error?: unknown };
-}
-
-function assert(value: unknown, message: string) {
-  if (!value) throw new Error(message);
-  console.log("ok", message);
 }
 
 main().catch((error) => {
