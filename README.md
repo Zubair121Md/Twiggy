@@ -114,13 +114,13 @@ All 40 intents from `data/intents.json`, planner mode, 27 December 2026:
 | Orders placed | 30 |
 | Constraint violations | 0 |
 | Average tool calls per intent | 6.15 |
-| Average reply | 22 ms on a production build with local Postgres, about 55 ms on the dev server |
+| Average reply | 22 ms on a production build with local Postgres. On the live site the same run averaged 2736 ms. |
 | Model cost | $0, because no model was used |
 
 How to read these numbers:
 
 - The planner was developed against these intents, so 40 of 40 shows that they work. It does not predict the score on new phrasing.
-- The times leave out the network. A hosted app and database will be slower.
+- The local times leave out the network. The live run on 27 December 2026 also passed 40 of 40, with 0 constraint violations and $0 cost.
 - No results are claimed for a language model. That path was tested only with a scripted stand-in.
 - Ten intents correctly end without an order: Genie asks a question, or nothing in that city fits.
 
