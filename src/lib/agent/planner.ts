@@ -1,5 +1,7 @@
 import { updateProfile } from "../auth";
 import { mealPeriod } from "../clock";
+import { activeGroup, setGroupOpen, startGroup } from "../groups";
+import { currentWeather, weatherPick } from "../weather";
 import { baseName, compareBy, nameMatches, searchTokens, type SortBy } from "../match";
 import { rupees } from "../money";
 import { mcpCaller, type ToolCall, type ToolTrace } from "../mcp-client";
@@ -33,6 +35,7 @@ type CartLine = {
   spice_level: number;
   allergens: string[];
   eta_minutes: number;
+  added_by?: string | null;
 };
 export type Cart = {
   restaurant: { id: string; name: string; cuisine: string } | null;
@@ -42,6 +45,7 @@ export type Cart = {
   over_high_value: boolean;
   eta_minutes: number | null;
   address_line: string;
+  group?: { group_id: string; status: string } | null;
 };
 
 export type Preview = {
@@ -143,6 +147,16 @@ async function act(ctx: Context): Promise<AgentTurn> {
   const pending = state.pending === "confirm" || state.pending === "high_value";
   const inCart = parsed.unwanted.find((name) => linesNamed(cart, name).length);
 
+  const changing = ["search", "add", "swap", "remove", "quantity", "clear", "suggest", "usual", "list"].includes(parsed.action);
+  if (cart.group && changing) {
+    return say(
+      ctx,
+      cart.group.status === "open"
+        ? "A group order is open. Friends add dishes from the group link. Say \"close the group order\" when everyone is done, or cancel the group first."
+        : "This group order is closed and ready to review. Say \"check out\" to see the price, or cancel the group if you want a different dish.",
+    );
+  }
+
   switch (parsed.action) {
     case "track":
       return pending && /how long/i.test(ctx.text) ? previewAndAsk(ctx, `It would take about ${cart.eta_minutes} minutes.`) : track(ctx);
@@ -160,6 +174,7 @@ async function act(ctx: Context): Promise<AgentTurn> {
       return stay(ctx, `Orders go to ${cart.address_line}. I can't change the address from chat, so edit it in your profile if it's wrong.`);
     case "view_cart":
     case "checkout":
+      if (cart.group?.status === "open") return say(ctx, "The group order is still open. Say \"close the group order\" when everyone has added their dishes.");
       return cart.items.length ? previewAndAsk(ctx, "Here is your cart.") : ask(ctx, "Your cart is empty. What would you like to eat?");
     case "greet":
       return ask(ctx, `Hi ${ctx.user.name.split(" ")[0]}. ${openQuestion(ctx)}`);
@@ -179,6 +194,10 @@ async function act(ctx: Context): Promise<AgentTurn> {
       return add(ctx);
     case "list":
       return list(ctx);
+    case "group":
+      return groupOrder(ctx);
+    case "suggest":
+      return suggest(ctx);
     case "search":
       if (inCart && !parsed.dishes.length) return remove(ctx, inCart);
       if (onlyAboutMe(ctx)) return cart.items.length ? previewAndAsk(ctx, "Your cart still fits.") : ask(ctx, "What would you like to eat?");
@@ -191,6 +210,38 @@ async function act(ctx: Context): Promise<AgentTurn> {
 
 function openQuestion(ctx: Context) {
   return `It's ${mealPeriod()} time in ${ctx.user.city}. Do you have a dish, a cuisine, or a budget in mind?`;
+}
+
+async function groupOrder(ctx: Context): Promise<AgentTurn> {
+  const group = (await activeGroup(ctx.user.id)) ?? null;
+  if (group && /\b(?:close|done|lock|finish|review|ho gaya)\b/i.test(ctx.text)) {
+    if (group.status === "open") await setGroupOpen(ctx.user.id, false);
+    ctx.cart = (await ctx.call("view_cart")).result as Cart;
+    if (!ctx.cart.items.length) return say(ctx, "The group order is closed, but nobody added a dish. What would you like?");
+    return previewAndAsk(ctx, "The group order is closed, so friends can't add more.");
+  }
+  const started = group ?? (await startGroup(ctx.user.id), await activeGroup(ctx.user.id));
+  const verb = group ? "Your group order is open" : "I started a group order";
+  return say(ctx, `${verb}. Share this link with friends: ${ctx.origin}/group/${started!.code}. Each friend signs in and adds dishes that fit their own diet. When everyone is done, say "close the group order", and I'll show you the price.`);
+}
+
+/** Suggests a dish for the weather and the time of day, then shows the usual preview. */
+async function suggest(ctx: Context): Promise<AgentTurn> {
+  const weather = await currentWeather(ctx.user.city);
+  const pick = weatherPick(weather);
+  const sky = weather ? `It's ${weather.temperature}°C and ${weather.summary} in ${ctx.user.city}.` : `I couldn't get the weather for ${ctx.user.city}.`;
+  if (!pick) {
+    ctx.parsed = { ...ctx.parsed, action: "list", fresh: true };
+    return list(ctx).then((turn) => ({ ...turn, reply: `${sky} ${turn.reply}`, lead: `${sky} ${turn.lead}` }));
+  }
+  for (const query of pick.queries) {
+    const found = await findWithin(ctx, { query }, { query, quantity: 1 });
+    if (found.hits.length) {
+      const turn = await choose(ctx, found.hits[0], 1, `${sky} Since ${pick.why}, how about this?`);
+      return turn;
+    }
+  }
+  return ask(ctx, `${sky} I couldn't find a dish that suits it and your profile. What would you like?`);
 }
 
 /* ---------- limits stated in chat ---------- */
@@ -214,7 +265,9 @@ export async function applyStatedLimits(ctx: Context) {
   state.memory.scope = scope;
 
   for (const line of ctx.cart.items) {
-    const problem = lineProblem(ctx, line);
+    // A friend's dish follows the friend's diet, which the group checks. Only the host's allergens apply to it.
+    const friend = Boolean(ctx.cart.group) && Boolean(line.added_by) && line.added_by !== ctx.user.id;
+    const problem = friend ? friendProblem(ctx, line) : lineProblem(ctx, line);
     if (!problem) continue;
     await setLine(ctx, line.dish_id, 0);
     ctx.note += `I took ${baseName(line.name)} out of your cart because it ${problem}. `;
@@ -242,6 +295,11 @@ function lineProblem(ctx: Context, dish: { veg_type: string; allergens: string[]
     (diet === "eggetarian" && dish.veg_type !== "nonveg") ||
     ((diet === "veg" || diet === "jain") && dish.veg_type === "veg" && (diet !== "jain" || dish.jain_friendly !== false));
   return fits ? null : `doesn't fit ${diet === "eggetarian" ? "an" : "a"} ${DIET_LABEL[diet]} diet`;
+}
+
+function friendProblem(ctx: Context, dish: { allergens: string[] }) {
+  const hits = dish.allergens.filter((name) => ctx.user.allergens.includes(name));
+  return hits.length ? `contains ${listOf(hits.map(allergenLabel))}, which you can't have` : null;
 }
 
 function onlyAboutMe(ctx: Context) {
@@ -823,7 +881,9 @@ type PreviewResult = {
 export async function previewAndAsk(ctx: Context, lead: string): Promise<AgentTurn> {
   const { state, user } = ctx;
   // Last check before asking for a yes: nothing in the cart may break a limit stated in chat.
-  const unsafe = ctx.cart.items.map((line) => ({ line, problem: lineProblem(ctx, line) })).find((entry) => entry.problem);
+  const unsafe = ctx.cart.items
+    .map((line) => ({ line, problem: ctx.cart.group && line.added_by && line.added_by !== ctx.user.id ? friendProblem(ctx, line) : lineProblem(ctx, line) }))
+    .find((entry) => entry.problem);
   if (unsafe) return ask(ctx, `${baseName(unsafe.line.name)} ${unsafe.problem}, so I won't order it. What would you like instead?`);
 
   const { result, isError } = await ctx.call("preview_order");

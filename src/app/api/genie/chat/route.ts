@@ -1,6 +1,7 @@
 import { getUserById, issueSession, userFromRequest } from "@/lib/auth";
 import { rejectCrossSite } from "@/lib/http";
 import { llmConfig } from "@/lib/llm";
+import { parseRequest } from "@/lib/agent/parse";
 import { runLlmAgent } from "@/lib/agent/llm-agent";
 import { runPlanner, type AgentInput, type AgentTurn } from "@/lib/agent/planner";
 import { saveMessage } from "@/lib/agent/state";
@@ -86,7 +87,9 @@ export async function POST(request: Request) {
 
 async function run(input: AgentInput): Promise<{ mode: "llm" | "planner"; turn: AgentTurn; cost: number }> {
   const config = process.env.GENIE_PLANNER === "1" ? null : llmConfig();
-  if (config) {
+  const action = parseRequest(input.text).action;
+  // Group links and weather picks are built in code. The model has no tool for either.
+  if (config && action !== "group" && action !== "suggest") {
     try {
       const turn = await runLlmAgent(input, config);
       return { mode: "llm", turn, cost: turn.cost };

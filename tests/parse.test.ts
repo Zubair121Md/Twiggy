@@ -34,6 +34,13 @@ test("a plain no is a no, and a no with an edit is an edit", () => {
   for (const text of ["no peanuts", "no, make it two", "no egg please", "not spicy"]) assert.equal(isNegative(text), false, text);
 });
 
+test("group orders and weather suggestions are read before a general list", () => {
+  assert.equal(parseRequest("start a group order").action, "group");
+  assert.equal(parseRequest("close the group order").action, "group");
+  assert.equal(parseRequest("what should I eat?").action, "suggest");
+  assert.equal(parseRequest("suggest something").action, "suggest");
+});
+
 test("reads limits", () => {
   const parsed = parseRequest("order something spicy under ₹300 that arrives in 30 minutes, no peanuts, I am vegetarian");
   assert.equal(parsed.action, "search");

@@ -283,8 +283,9 @@ async function cartRows(userId: string) {
     prep_minutes: number;
     restaurant_id: string;
     restaurant_name: string;
+    added_by: string | null;
   }>(
-    `select ci.dish_id, ci.quantity, d.name, d.price, d.veg_type, d.jain_friendly, d.spice_level,
+    `select ci.added_by, ci.dish_id, ci.quantity, d.name, d.price, d.veg_type, d.jain_friendly, d.spice_level,
             d.allergens, d.prep_minutes, d.restaurant_id, r.name as restaurant_name
      from cart_items ci
      join dishes d on d.id = ci.dish_id
@@ -324,6 +325,7 @@ export async function viewCart(userId: string) {
       spice_level: Number(row.spice_level),
       allergens: dish.allergens,
       eta_minutes: deliveryEta(Number(row.prep_minutes), km),
+      added_by: row.added_by,
     };
   });
   const subtotal = items.reduce((sum, item) => sum + item.line_total, 0);
@@ -340,6 +342,8 @@ export async function viewCart(userId: string) {
     over_high_value: subtotal > HIGH_VALUE,
     eta_minutes: eta,
     address_line: user.addressLine,
+    // Set while a group order is filling this cart, so Genie leaves friends' dishes alone.
+    group: await cartGroup(userId),
   };
 }
 
@@ -353,7 +357,7 @@ function cartHash(items: { dish_id: string; quantity: number }[], restaurantId: 
 
 const MAX_QUANTITY = 20;
 
-export async function addToCart(userId: string, dishId: string, quantity = 1) {
+export async function addToCart(userId: string, dishId: string, quantity = 1, options: { group?: boolean } = {}) {
   const user = await requireUser(userId);
   const dish = await getDish(dishId);
   const restaurant = await getRestaurant(dish.restaurant_id);
@@ -362,16 +366,23 @@ export async function addToCart(userId: string, dishId: string, quantity = 1) {
   if (restaurant.city !== user.city) {
     throw new CommerceError("CITY_MISMATCH", `${restaurant.name} delivers in ${restaurant.city}, not ${user.city}`);
   }
-  if (!dietAllows(user.diet, dish)) {
-    throw new CommerceError("DIET_BLOCKED", `${dish.name} does not fit your ${DIET_LABEL[user.diet]} diet`);
-  }
-  const hits = allergenHits(dish, user.allergens);
-  if (hits.length) {
-    throw new CommerceError("ALLERGEN_BLOCKED", `${dish.name} contains ${hits.map(allergenLabel).join(", ")}, which is on your allergen list`);
-  }
 
   const qty = Math.round(quantity);
   await sql("insert into carts (user_id) values ($1) on conflict do nothing", [userId]);
+  if (!options.group) await assertOwnCart(userId);
+  else await assertGroupCart(userId);
+
+  // Removing a dish is always allowed. Adding one is checked against the person who will eat it.
+  if (qty > 0) {
+    // A group member's dish was already checked against that member's own diet in groups.ts.
+    if (!options.group && !dietAllows(user.diet, dish)) {
+      throw new CommerceError("DIET_BLOCKED", `${dish.name} does not fit your ${DIET_LABEL[user.diet]} diet`);
+    }
+    const hits = allergenHits(dish, user.allergens);
+    if (hits.length) {
+      throw new CommerceError("ALLERGEN_BLOCKED", `${dish.name} contains ${hits.map(allergenLabel).join(", ")}, which is on your allergen list`);
+    }
+  }
   const current = await viewCart(userId);
 
   if (qty <= 0) {
@@ -411,9 +422,32 @@ export async function addToCart(userId: string, dishId: string, quantity = 1) {
   return { ...cart, added: { dish_id: dish.id, name: dish.name, quantity: qty }, cart_replaced: replaced };
 }
 
-export async function setCartQuantity(userId: string, dishId: string, quantity: number) {
+async function cartGroup(userId: string) {
+  const rows = await sql<{ group_id: string | null; status: string | null }>(
+    "select c.group_id, g.status from carts c left join group_orders g on g.id = c.group_id where c.user_id = $1",
+    [userId],
+  );
+  return rows[0]?.group_id ? rows[0] : null;
+}
+
+/** A cart filled by a group belongs to the host. A member who changes it from outside the group is refused. */
+async function assertOwnCart(userId: string) {
+  const group = await cartGroup(userId);
+  if (group?.status === "open") throw new CommerceError("GROUP_OPEN", "A group order is open. Close it first, or change dishes from the group page");
+  // A closed group stays on the cart until the order is placed, so each friend's dish keeps that friend's diet.
+}
+
+/** Group pages may change the cart only while the group is open. */
+async function assertGroupCart(userId: string) {
+  const group = await cartGroup(userId);
+  if (group?.status !== "open") throw new CommerceError("GROUP_CLOSED", "The host has closed this group order");
+}
+
+export async function setCartQuantity(userId: string, dishId: string, quantity: number, options: { group?: boolean } = {}) {
   await requireUser(userId);
-  if (quantity <= 0) return addToCart(userId, dishId, 0);
+  if (!options.group) await assertOwnCart(userId);
+  else await assertGroupCart(userId);
+  if (quantity <= 0) return addToCart(userId, dishId, 0, options);
   if (quantity > MAX_QUANTITY) {
     throw new CommerceError("BAD_QUANTITY", `Twiggy takes at most ${MAX_QUANTITY} of one dish per order`);
   }
@@ -424,7 +458,7 @@ export async function setCartQuantity(userId: string, dishId: string, quantity: 
   if (!existing[0]) return addToCart(userId, dishId, quantity);
   const delta = quantity - Number(existing[0].quantity);
   if (delta === 0) return viewCart(userId);
-  if (delta > 0) return addToCart(userId, dishId, delta);
+  if (delta > 0) return addToCart(userId, dishId, delta, options);
   await sql("update cart_items set quantity = $3 where user_id = $1 and dish_id = $2", [
     userId,
     dishId,
@@ -433,7 +467,8 @@ export async function setCartQuantity(userId: string, dishId: string, quantity: 
   return viewCart(userId);
 }
 
-export async function clearCart(userId: string) {
+export async function clearCart(userId: string, options: { group?: boolean } = {}) {
+  if (!options.group) await assertOwnCart(userId);
   await sql("delete from cart_items where user_id = $1", [userId]);
   await sql("update carts set restaurant_id = null, updated_at = $2 where user_id = $1", [
     userId,
@@ -449,10 +484,18 @@ async function assertCartFits(user: UserProfile, items: { dish_id: string; name:
   if (restaurant.city !== user.city) {
     throw new CommerceError("CITY_MISMATCH", `${restaurant.name} delivers in ${restaurant.city}, not ${user.city}`);
   }
+  const group = await cartGroup(user.id);
+  const eaters = group
+    ? new Map((await sql<{ dish_id: string; added_by: string | null }>("select dish_id, added_by from cart_items where user_id = $1", [user.id])).map((row) => [row.dish_id, row.added_by ?? user.id]))
+    : null;
   for (const item of items) {
     const dish = await getDish(item.dish_id);
-    if (!dietAllows(user.diet, dish) || allergenHits(dish, user.allergens).length) {
-      throw new CommerceError("CART_UNSAFE", `${item.name} no longer matches your diet or allergen profile`);
+    // In a group each dish is checked against the diet of whoever added it. The host's allergens apply to every dish.
+    const ownerId = eaters?.get(item.dish_id) ?? user.id;
+    const owner = ownerId === user.id ? user : ((await getUserById(ownerId)) ?? user);
+    const unfit = !dietAllows(owner.diet, dish) || allergenHits(dish, owner.allergens).length > 0;
+    if (unfit || allergenHits(dish, user.allergens).length) {
+      throw new CommerceError("CART_UNSAFE", `${item.name} no longer matches ${owner.id === user.id ? "your" : `${owner.name.split(" ")[0]}'s`} diet or allergen profile`);
     }
   }
 }
@@ -462,6 +505,13 @@ export async function previewOrder(userId: string, acknowledgeHighValue = false)
   const cart = await viewCart(userId);
   if (!cart.items.length || !cart.restaurant) {
     throw new CommerceError("EMPTY_CART", "Your cart is empty");
+  }
+  const group = await sql<{ status: string }>(
+    "select g.status from carts c join group_orders g on g.id = c.group_id where c.user_id = $1",
+    [userId],
+  );
+  if (group[0] && group[0].status !== "locked") {
+    throw new CommerceError("GROUP_OPEN", group[0].status === "open" ? "Close the group order first, so friends can't add more after you see the price" : "This group order has ended");
   }
   const restaurant = await getRestaurant(cart.restaurant.id);
   const accepting = restaurantAccepting(restaurant);
@@ -623,10 +673,11 @@ export async function placeOrder(userId: string, confirmationId: string) {
       );
     }
     await run("delete from cart_items where user_id = $1", [userId]);
-    await run("update carts set restaurant_id = null, updated_at = $2 where user_id = $1", [
+    await run("update carts set restaurant_id = null, group_id = null, updated_at = $2 where user_id = $1", [
       userId,
       placedAt.toISOString(),
     ]);
+    await run("update group_orders set status = 'placed' where host_id = $1 and status = 'locked'", [userId]);
   });
   await rememberOrder(userId, orderId, {
     usual_restaurant: restaurant.name,

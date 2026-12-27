@@ -20,7 +20,9 @@ export type Action =
   | "greet"
   | "thanks"
   | "help"
-  | "unclear";
+  | "unclear"
+  | "group"
+  | "suggest";
 
 export type DishAsk = { query: string; quantity: number | null };
 
@@ -324,6 +326,8 @@ export function parseRequest(message: string): Parsed {
   else if (has(/\bmake it\b/) && signals) action = "swap";
   else if (has(/\b(?:add|also|too|as well|bhi|along with)\b|^aur\b|^plus\b/) && signals && !has(/\btoo (?:much|spicy|expensive|slow|costly)\b/)) action = "add";
   else if (has(/\btoo (?:spicy|expensive|slow|costly|much)\b/)) action = "swap";
+  else if (has(/\bgroup order\b|\border (?:together|with friends)\b|\binvite (?:my )?friends\b|\bgroup link\b|\bdoston ke saath\b|\bclose (?:the |my )?group\b|\bgroup (?:order )?(?:is )?done\b|\bsabne order kar diya\b/)) action = "group";
+  else if (has(/\bweather\b|\bwhat should i (?:eat|order|have)\b|\bsuggest something\b|\bmood\b|\bmausam\b/) && !signals) action = "suggest";
   else if (
     !restaurant &&
     has(/\bwhat (?:else|all|do you|can|are|is)\b|\bwhat'?s\b|\bwhich\b|\bsuggest|\brecommend|\boptions?\b|\bmenu\b|\bshow me\b|\blist\b|\bkya (?:hai|milega)\b|\banything else\b|\bdo you have\b/) &&

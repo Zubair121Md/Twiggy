@@ -9,6 +9,8 @@ Say "order something spicy under ₹300 that arrives in 30 minutes, no peanuts, 
 - **Commerce API:** accounts, profiles, restaurant and dish search, carts, orders, and an order simulator.
 - **MCP server:** eight typed tools at `/mcp` over Streamable HTTP. Each bearer token belongs to one user. Genie uses the same tools from inside the app.
 - **Genie:** a web chat with streamed replies, a readable list of the steps it took, order cards that update live, and voice input.
+- **Group orders:** the host shares a link. Each friend adds dishes that fit their own diet. The host closes the group, sees one price, and says yes.
+- **Weather suggestions:** "what should I eat?" looks up the weather in your city and suggests a dish that fits it.
 - **Guardrails in code:** diet, allergens, closed restaurants, a second yes above ₹2,000 or above your budget, and one order per confirmation id.
 
 The catalogue is the provided dataset in `data/`: 120 restaurants, 3,000 dishes, and 40 test intents.
@@ -96,6 +98,8 @@ npm test                 # request parser
 npm run test:commerce    # rules, through the official MCP client
 npm run test:agent       # whole conversations
 npm run eval             # the 40 dataset intents
+npm run test:guardrails  # allergen, diet, budget, confirmation, and planted instructions
+npm run test:group       # group orders and a weather suggestion
 ```
 
 Set `TWIGGY_URL` to test another host. Each run creates new users there.
@@ -136,7 +140,9 @@ How to read these numbers:
 - Orders move through their stages in about two minutes, so a demo doesn't take 40.
 - `/api/eval/token` is public, as the brief asks, and has no rate limit.
 - Voice needs a browser with speech recognition, such as Chrome.
-- There are no group orders or weather suggestions.
+- A group order is one cart and one payment, from the host. Two people cannot add the same dish as separate lines.
+- Weather comes from Open-Meteo, and from wttr.in if Open-Meteo refuses the request. If neither answers, Genie says so and asks what you want.
+- The language-model path has not been run against a live model in this repository's own checks. Without a key, Genie uses the planner.
 
 ## Deploy
 

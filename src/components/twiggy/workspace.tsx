@@ -5,6 +5,7 @@ import { useCallback, useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { CartPanel } from "./cart-panel";
+import { GroupCard } from "./group-card";
 import { SignedOutError, streamTurn } from "./chat-stream";
 import { Composer } from "./composer";
 import { Conversation } from "./conversation";
@@ -130,6 +131,11 @@ export function Workspace({ user, onUser, onSignedOut }: Props) {
     }
   }
 
+  async function reloadCart() {
+    const response = await fetch("/api/cart");
+    if (response.ok) setCart((await response.json()) as Cart);
+  }
+
   async function logOut() {
     const response = await fetch("/api/auth/logout", { method: "POST" }).catch(() => null);
     if (response?.ok) onSignedOut();
@@ -210,6 +216,7 @@ export function Workspace({ user, onUser, onSignedOut }: Props) {
         </main>
         <aside className="hidden w-80 shrink-0 overflow-y-auto border-l bg-card p-5 lg:block xl:w-96">
           <h2 className="mb-3 text-lg font-semibold">Cart</h2>
+          <GroupCard refreshKey={`${count}-${busy}`} onChanged={() => void reloadCart()} />
           {panel}
           {latest.length > 0 && <PastOrders orders={latest} />}
         </aside>
@@ -220,6 +227,7 @@ export function Workspace({ user, onUser, onSignedOut }: Props) {
           <SheetHeader className="px-0">
             <SheetTitle className="text-lg">Cart</SheetTitle>
           </SheetHeader>
+          <GroupCard refreshKey={`${count}-${busy}`} onChanged={() => void reloadCart()} />
           {panel}
         </SheetContent>
       </Sheet>

@@ -11,7 +11,9 @@
     "test:commerce": "tsx scripts/test-commerce.ts",
     "typecheck": "tsc --noEmit",
     "test": "tsx --test tests/*.test.ts",
-    "test:agent": "tsx scripts/test-agent.ts"
+    "test:agent": "tsx scripts/test-agent.ts",
+    "test:guardrails": "tsx scripts/test-guardrails.ts",
+    "test:group": "tsx scripts/test-group.ts"
   },
   "dependencies": {
     "@base-ui/react": "^1.10.0",

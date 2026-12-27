@@ -66,6 +66,7 @@ The rule behind the table: changing a cart is easy to undo, so Genie acts and sh
 | Expensive order | `previewOrder` accepts the second approval only after a first preview of the same cart |
 | Instructions in restaurant text | Descriptions are returned as marked data. The planner never reads them as commands, and the model has no ordering tool. |
 | Another user's data | The user comes from the token, never from a tool argument |
+| A friend's dish in a group | The dish is checked against the friend who added it. The host's allergens still apply to every dish. The host's own diet does not remove a friend's dish. |
 | Requests from other sites | `rejectCrossSite` in `http.ts` |
 
 ## Model mode
@@ -86,3 +87,4 @@ Delivery time is the dish's preparation time plus travel: straight-line distance
 - **Stateless MCP.** Each request stands alone, which suits serverless hosting. The server cannot push messages to clients.
 - **Status from time.** This is simple and always consistent, but it is a simulation. Real kitchens would need stored events.
 - **City-centre location.** It avoids a geocoding service, and it makes delivery times approximate.
+- **Group cart.** Friends fill the host's cart. The host pays. Each line stores who added it, so checkout can apply that person's diet. A closed group stays attached to the cart until the order is placed.
